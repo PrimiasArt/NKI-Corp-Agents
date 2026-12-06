@@ -1,11 +1,16 @@
 import type {
+  AgentRecord,
   ApprovalRecord,
+  BusinessKpiRecord,
+  CreateDataSourceInput,
   CreateTaskInput,
+  DataSourceRecord,
   HubOverviewSnapshot,
   ResolveApprovalInput,
   RoutineRecord,
   TaskMessageRecord,
   TaskRecord,
+  UpsertAgentUiInput,
 } from "@nki/protocol";
 
 export interface CatalogPayload {
@@ -55,6 +60,63 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const hubApi = {
   getOverview: () => requestJson<HubOverviewSnapshot>("/api/overview"),
   getCatalog: () => requestJson<CatalogPayload>("/api/catalog"),
+
+  // Agents CRUD (Web UI)
+  createAgent: (input: UpsertAgentUiInput) =>
+    requestJson<AgentRecord>("/api/agents", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateAgent: (slug: string, input: UpsertAgentUiInput) =>
+    requestJson<AgentRecord>(`/api/agents/${slug}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteAgent: (slug: string) =>
+    requestJson<{ deleted: boolean }>(`/api/agents/${slug}`, {
+      method: "DELETE",
+    }),
+
+  // Real Data Sources & Webhooks
+  getDataSources: () => requestJson<DataSourceRecord[]>("/api/data-sources"),
+  createDataSource: (input: CreateDataSourceInput) =>
+    requestJson<DataSourceRecord>("/api/data-sources", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  syncDataSource: (id: string) =>
+    requestJson<DataSourceRecord>(`/api/data-sources/${id}/sync`, {
+      method: "POST",
+    }),
+  deleteDataSource: (id: string) =>
+    requestJson<{ deleted: boolean }>(`/api/data-sources/${id}`, {
+      method: "DELETE",
+    }),
+  sendTestWebhook: (slug: string, payload: Record<string, unknown>) =>
+    requestJson<{ received: boolean; triggeredTaskId: string | null }>(
+      `/api/webhooks/${slug}`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  // KPIs
+  updateKpi: (
+    businessLine: "fnb" | "printing_3d",
+    patch: Partial<
+      Pick<
+        BusinessKpiRecord,
+        "ordersAchieved" | "ordersTarget" | "adSpendVnd" | "adBudgetVnd" | "paceStatus"
+      >
+    >,
+  ) =>
+    requestJson<BusinessKpiRecord>(`/api/kpis/${businessLine}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  // Tasks, Approvals & Routines
   getTasks: () => requestJson<TaskRecord[]>("/api/tasks"),
   getTaskDetail: (id: string) =>
     requestJson<{

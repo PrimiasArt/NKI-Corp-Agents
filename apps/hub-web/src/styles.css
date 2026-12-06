@@ -337,7 +337,9 @@ dialog {
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 1.5rem;
-  max-inline-size: 540px;
+  max-inline-size: 640px;
+  max-block-size: 88dvh;
+  overflow-y: auto;
   inline-size: calc(100% - 2rem);
   box-shadow: var(--shadow-md);
   background: var(--bg-surface);

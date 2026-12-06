@@ -36,9 +36,7 @@ export class NkiAgentsWorker {
     this.ws = ws;
 
     ws.on("open", () => {
-      const manifests: AgentManifest[] = [...this.agents.values()].map(
-        ({ systemPrompt: _sp, ...manifest }) => manifest,
-      );
+      const manifests: AgentManifest[] = [...this.agents.values()];
       this.send({
         type: "agent:register",
         secret: this.options.hubSecret,
@@ -80,9 +78,35 @@ export class NkiAgentsWorker {
   private async handleHubMessage(msg: HubToAgentWsMessage): Promise<void> {
     switch (msg.type) {
       case "hub:registered": {
+        for (const uiAgent of msg.uiManagedAgents ?? []) {
+          this.agents.set(uiAgent.slug, {
+            ...uiAgent,
+            systemPrompt:
+              uiAgent.systemPrompt ||
+              `Bạn là ${uiAgent.name} (${uiAgent.title}) thuộc NKI Corp.`,
+          });
+        }
         console.log(
           `✅ Đã kết nối vào NKI Corp Hub! ${msg.acceptedAgents.length} Agents trực tuyến: ${msg.acceptedAgents.join(", ")}`,
         );
+        break;
+      }
+
+      case "hub:sync_agent": {
+        if (msg.action === "delete") {
+          this.agents.delete(msg.agentSlug);
+          console.log(`[NKI-AGENTS] Đã gỡ Agent '${msg.agentSlug}' khỏi bộ nhớ.`);
+        } else if (msg.agent) {
+          this.agents.set(msg.agent.slug, {
+            ...msg.agent,
+            systemPrompt:
+              msg.agent.systemPrompt ||
+              `Bạn là ${msg.agent.name} (${msg.agent.title}) thuộc NKI Corp.`,
+          });
+          console.log(
+            `[NKI-AGENTS] ⚡ Đã nạp nóng Agent '${msg.agent.slug}' từ Web UI!`,
+          );
+        }
         break;
       }
 
@@ -92,9 +116,27 @@ export class NkiAgentsWorker {
       }
 
       case "hub:dispatch_task": {
-        const { task, messages, resolvedApprovals, kpis } = msg;
-        const agent = this.agents.get(task.assignedAgentSlug);
-        if (!agent) {
+        const {
+          agentConfig,
+          task,
+          messages,
+          resolvedApprovals,
+          kpis,
+          dataSources,
+        } = msg;
+
+        const baseAgent = this.agents.get(task.assignedAgentSlug);
+        const effectiveAgent: AgentDefinition | undefined = agentConfig
+          ? {
+              ...agentConfig,
+              systemPrompt:
+                agentConfig.systemPrompt ||
+                baseAgent?.systemPrompt ||
+                `Bạn là ${agentConfig.name} (${agentConfig.title}) thuộc NKI Corp.`,
+            }
+          : baseAgent;
+
+        if (!effectiveAgent) {
           this.send({
             type: "task:failed",
             taskId: task.id,
@@ -107,21 +149,22 @@ export class NkiAgentsWorker {
         this.send({
           type: "task:started",
           taskId: task.id,
-          agentSlug: agent.slug,
+          agentSlug: effectiveAgent.slug,
         });
 
         try {
           const output = await runAgentTurn({
-            agent,
+            agent: effectiveAgent,
             task,
             messages,
             resolvedApprovals,
             kpis,
+            dataSources: dataSources ?? [],
             onDelta: (delta) => {
               this.send({
                 type: "task:delta",
                 taskId: task.id,
-                agentSlug: agent.slug,
+                agentSlug: effectiveAgent.slug,
                 delta,
               });
             },
@@ -129,7 +172,7 @@ export class NkiAgentsWorker {
               this.send({
                 type: "task:tool_event",
                 taskId: task.id,
-                agentSlug: agent.slug,
+                agentSlug: effectiveAgent.slug,
                 phase,
                 toolName,
                 payload,
@@ -139,7 +182,7 @@ export class NkiAgentsWorker {
               this.send({
                 type: "task:request_approval",
                 taskId: task.id,
-                agentSlug: agent.slug,
+                agentSlug: effectiveAgent.slug,
                 ...approvalReq,
               });
             },
@@ -147,7 +190,7 @@ export class NkiAgentsWorker {
               this.send({
                 type: "task:delegate",
                 parentTaskId: task.id,
-                fromAgentSlug: agent.slug,
+                fromAgentSlug: effectiveAgent.slug,
                 ...subtaskReq,
               });
             },
@@ -156,7 +199,7 @@ export class NkiAgentsWorker {
           this.send({
             type: "task:completed",
             taskId: task.id,
-            agentSlug: agent.slug,
+            agentSlug: effectiveAgent.slug,
             output: output.text,
             tokensUsed: output.tokensUsed,
           });
@@ -164,7 +207,7 @@ export class NkiAgentsWorker {
           this.send({
             type: "task:failed",
             taskId: task.id,
-            agentSlug: agent.slug,
+            agentSlug: effectiveAgent.slug,
             error: err instanceof Error ? err.message : String(err),
           });
         }

@@ -1,9 +1,16 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
+  AVAILABLE_AGENT_TOOLS,
   BUSINESS_LINE_LABELS,
+  DATA_SOURCE_TYPE_LABELS,
   DEPARTMENT_LABELS,
+  type AgentRecord,
   type ApprovalRecord,
+  type BusinessKpiRecord,
   type BusinessLine,
+  type DataSourceRecord,
+  type DataSourceSyncTarget,
+  type DataSourceType,
   type DepartmentId,
   type HubOverviewSnapshot,
   type HubUiWsEvent,
@@ -14,7 +21,13 @@ import {
 } from "@nki/protocol";
 import { hubApi, type CatalogPayload } from "./api.js";
 
-type NavTab = "morning" | "approvals" | "workspace" | "org" | "routines";
+type NavTab =
+  | "morning"
+  | "approvals"
+  | "workspace"
+  | "org"
+  | "datasources"
+  | "routines";
 
 const STATUS_LABELS: Record<TaskRecord["status"], string> = {
   queued: "Đang xếp hàng",
@@ -24,52 +37,123 @@ const STATUS_LABELS: Record<TaskRecord["status"], string> = {
   failed: "Lỗi thực thi",
 };
 
+function slugifyVi(input: string): string {
+  return input
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d")
+    .replace(/Đ/g, "d")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("morning");
   const [overview, setOverview] = useState<HubOverviewSnapshot | null>(null);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([]);
   const [routines, setRoutines] = useState<RoutineRecord[]>([]);
+  const [dataSources, setDataSources] = useState<DataSourceRecord[]>([]);
   const [catalog, setCatalog] = useState<CatalogPayload | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [syncingSourceId, setSyncingSourceId] = useState<string | null>(null);
 
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [selectedMessages, setSelectedMessages] = useState<TaskMessageRecord[]>([]);
-  const [streamingText, setStreamingText] = useState<Record<string, string>>({});
+  const [selectedMessages, setSelectedMessages] = useState<TaskMessageRecord[]>(
+    [],
+  );
+  const [streamingText, setStreamingText] = useState<Record<string, string>>(
+    {},
+  );
   const [replyInput, setReplyInput] = useState("");
 
   // Native <dialog> refs (Modern Web Guidance compliant)
   const newTaskDialogRef = useRef<HTMLDialogElement | null>(null);
   const approvalDialogRef = useRef<HTMLDialogElement | null>(null);
+  const agentBuilderDialogRef = useRef<HTMLDialogElement | null>(null);
+  const dataSourceDialogRef = useRef<HTMLDialogElement | null>(null);
+  const kpiDialogRef = useRef<HTMLDialogElement | null>(null);
+
   const newTaskTitleId = useId();
   const approvalDialogTitleId = useId();
+  const agentDialogTitleId = useId();
+  const dataSourceDialogTitleId = useId();
+  const kpiDialogTitleId = useId();
   const kpiTableCaptionId = useId();
   const partsTableCaptionId = useId();
 
-  // Form state cho Giao việc mới
+  // Form state: Giao việc mới
   const [newTaskTitle, setNewTaskTitle] = useState("");
   const [newTaskDesc, setNewTaskDesc] = useState("");
   const [newTaskAgent, setNewTaskAgent] = useState("cmo");
   const [newTaskLine, setNewTaskLine] = useState<BusinessLine>("shared");
-  const [newTaskPriority, setNewTaskPriority] = useState<TaskPriority>("normal");
+  const [newTaskPriority, setNewTaskPriority] =
+    useState<TaskPriority>("normal");
 
-  // Form state cho Duyệt 8 điểm dừng
-  const [activeApproval, setActiveApproval] = useState<ApprovalRecord | null>(null);
+  // Form state: Duyệt 8 điểm dừng
+  const [activeApproval, setActiveApproval] = useState<ApprovalRecord | null>(
+    null,
+  );
   const [reviewerNote, setReviewerNote] = useState("");
+
+  // Form state: Tạo / Chỉnh sửa Agent trực tiếp trên Web UI
+  const [editingAgentMode, setEditingAgentMode] = useState<"create" | "edit">(
+    "create",
+  );
+  const [agName, setAgName] = useState("");
+  const [agSlug, setAgSlug] = useState("");
+  const [agTitle, setAgTitle] = useState("");
+  const [agEmoji, setAgEmoji] = useState("🤖");
+  const [agDept, setAgDept] = useState<DepartmentId>("custom");
+  const [agLine, setAgLine] = useState<BusinessLine>("shared");
+  const [agReportsTo, setAgReportsTo] = useState("ceo");
+  const [agModel, setAgModel] = useState("gemini-4-hydrogen");
+  const [agDesc, setAgDesc] = useState("");
+  const [agPrompt, setAgPrompt] = useState("");
+  const [agTools, setAgTools] = useState<string[]>([
+    "fetch_live_url",
+    "query_data_source",
+    "read_nki_knowledge",
+    "request_boss_approval",
+  ]);
+
+  // Form state: Kết nối Nguồn Dữ Liệu Thật
+  const [dsName, setDsName] = useState("");
+  const [dsSlug, setDsSlug] = useState("");
+  const [dsType, setDsType] = useState<DataSourceType>("google_sheets_csv");
+  const [dsLine, setDsLine] = useState<BusinessLine>("shared");
+  const [dsUrl, setDsUrl] = useState("");
+  const [dsMethod, setDsMethod] = useState<"GET" | "POST">("GET");
+  const [dsHeaders, setDsHeaders] = useState("{}");
+  const [dsSyncTarget, setDsSyncTarget] =
+    useState<DataSourceSyncTarget>("none");
+  const [dsTriggerAgent, setDsTriggerAgent] = useState("");
+
+  // Form state: Cập nhật KPI thực tế nhanh
+  const [editingKpi, setEditingKpi] = useState<BusinessKpiRecord | null>(null);
+  const [kpiOrders, setKpiOrders] = useState(0);
+  const [kpiTarget, setKpiTarget] = useState(0);
+  const [kpiSpend, setKpiSpend] = useState(0);
+  const [kpiBudget, setKpiBudget] = useState(0);
+  const [kpiPace, setKpiPace] = useState("");
 
   const refreshAll = useCallback(async () => {
     try {
-      const [ov, tList, apList, rList, cat] = await Promise.all([
+      const [ov, tList, apList, rList, dsList, cat] = await Promise.all([
         hubApi.getOverview(),
         hubApi.getTasks(),
         hubApi.getApprovals(),
         hubApi.getRoutines(),
+        hubApi.getDataSources(),
         hubApi.getCatalog(),
       ]);
       setOverview(ov);
       setTasks(tList);
       setApprovals(apList);
       setRoutines(rList);
+      setDataSources(dsList);
       setCatalog(cat);
       setErrorBanner(null);
       setSelectedTaskId((prev) => prev ?? tList[0]?.id ?? null);
@@ -117,6 +201,9 @@ export function App() {
             setOverview((prev) =>
               prev ? { ...prev, agents: event.agents } : prev,
             );
+          } else if (event.type === "datasources:updated") {
+            setDataSources(event.dataSources);
+            void hubApi.getOverview().then(setOverview).catch(() => {});
           } else if (event.type === "task:updated") {
             setTasks((prev) => {
               const exists = prev.some((t) => t.id === event.task.id);
@@ -173,7 +260,7 @@ export function App() {
             void refreshAll();
           }
         } catch {
-          // ignore malformed ws frame
+          // ignore malformed frame
         }
       };
       ws.onclose = () => {
@@ -191,21 +278,26 @@ export function App() {
 
   // Reset dialog.returnValue on close per modern-web-guidance `dialog` rule
   useEffect(() => {
-    const d1 = newTaskDialogRef.current;
-    const d2 = approvalDialogRef.current;
+    const dialogs = [
+      newTaskDialogRef.current,
+      approvalDialogRef.current,
+      agentBuilderDialogRef.current,
+      dataSourceDialogRef.current,
+      kpiDialogRef.current,
+    ];
     const resetReturnVal = (e: Event) => {
       (e.currentTarget as HTMLDialogElement).returnValue = "";
     };
-    d1?.addEventListener("close", resetReturnVal);
-    d2?.addEventListener("close", resetReturnVal);
+    for (const d of dialogs) d?.addEventListener("close", resetReturnVal);
     return () => {
-      d1?.removeEventListener("close", resetReturnVal);
-      d2?.removeEventListener("close", resetReturnVal);
+      for (const d of dialogs) d?.removeEventListener("close", resetReturnVal);
     };
   }, []);
 
-  const openNewTaskModal = (defaultAgentSlug?: string) => {
+  const openNewTaskModal = (defaultAgentSlug?: string, defaultTitle?: string, defaultDesc?: string) => {
     if (defaultAgentSlug) setNewTaskAgent(defaultAgentSlug);
+    if (defaultTitle !== undefined) setNewTaskTitle(defaultTitle);
+    if (defaultDesc !== undefined) setNewTaskDesc(defaultDesc);
     newTaskDialogRef.current?.showModal();
   };
 
@@ -264,10 +356,172 @@ export function App() {
     setActiveApproval(null);
   };
 
+  // Mở modal Tạo hoặc Chỉnh sửa Agent trực tiếp trên Web UI
+  const openCreateAgentModal = () => {
+    setEditingAgentMode("create");
+    setAgName("");
+    setAgSlug("");
+    setAgTitle("");
+    setAgEmoji("🤖");
+    setAgDept("custom");
+    setAgLine("shared");
+    setAgReportsTo("ceo");
+    setAgModel("gemini-4-hydrogen");
+    setAgDesc("");
+    setAgPrompt(
+      "Bạn là chuyên viên AI của NKI Corp.\nNhiệm vụ của bạn:\n1. Đọc dữ liệu thật từ nguồn đã kết nối (query_data_source) hoặc đọc link trực tiếp (fetch_live_url).\n2. Phân tích số liệu chính xác, ngắn gọn, dễ hành động.\n3. Trình Sếp duyệt qua request_boss_approval nếu liên quan đến ngân sách, giá bán hoặc khiếu nại.",
+    );
+    setAgTools([
+      "fetch_live_url",
+      "query_data_source",
+      "read_nki_knowledge",
+      "request_boss_approval",
+    ]);
+    agentBuilderDialogRef.current?.showModal();
+  };
+
+  const openEditAgentModal = (agent: AgentRecord) => {
+    setEditingAgentMode("edit");
+    setAgName(agent.name);
+    setAgSlug(agent.slug);
+    setAgTitle(agent.title);
+    setAgEmoji(agent.avatarEmoji);
+    setAgDept(agent.department);
+    setAgLine(agent.businessLine);
+    setAgReportsTo(agent.reportsTo);
+    setAgModel(agent.model);
+    setAgDesc(agent.description);
+    setAgPrompt(
+      agent.systemPrompt ||
+        `Bạn là ${agent.name} (${agent.title}) thuộc NKI Corp. Hãy thực hiện nhiệm vụ chuyên môn chính xác và tuân thủ 8 cổng phê duyệt.`,
+    );
+    setAgTools(agent.tools);
+    agentBuilderDialogRef.current?.showModal();
+  };
+
+  const toggleAgentTool = (toolName: string) => {
+    setAgTools((prev) =>
+      prev.includes(toolName)
+        ? prev.filter((t) => t !== toolName)
+        : [...prev, toolName],
+    );
+  };
+
+  const handleSaveAgent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        slug: agSlug.trim(),
+        name: agName.trim(),
+        title: agTitle.trim(),
+        avatarEmoji: agEmoji.trim() || "🤖",
+        department: agDept,
+        businessLine: agLine,
+        reportsTo: agReportsTo.trim() || "ceo",
+        model: agModel,
+        description: agDesc.trim(),
+        systemPrompt: agPrompt.trim(),
+        tools: agTools,
+      };
+      if (editingAgentMode === "create") {
+        await hubApi.createAgent(payload);
+      } else {
+        await hubApi.updateAgent(payload.slug, payload);
+      }
+      agentBuilderDialogRef.current?.close();
+      await refreshAll();
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Không thể lưu cấu hình Agent",
+      );
+    }
+  };
+
+  const handleDeleteAgent = async (slug: string, name: string) => {
+    if (!window.confirm(`Bạn có chắc muốn xóa Agent "${name}" (${slug})?`)) {
+      return;
+    }
+    await hubApi.deleteAgent(slug);
+    await refreshAll();
+  };
+
+  // Mở modal Kết nối Nguồn Dữ Liệu Thật
+  const openCreateDataSourceModal = () => {
+    setDsName("");
+    setDsSlug("");
+    setDsType("google_sheets_csv");
+    setDsLine("shared");
+    setDsUrl("");
+    setDsMethod("GET");
+    setDsHeaders("{}");
+    setDsSyncTarget("none");
+    setDsTriggerAgent("");
+    dataSourceDialogRef.current?.showModal();
+  };
+
+  const handleCreateDataSource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await hubApi.createDataSource({
+        slug: dsSlug.trim(),
+        name: dsName.trim(),
+        sourceType: dsType,
+        businessLine: dsLine,
+        url: dsUrl.trim(),
+        method: dsMethod,
+        headersJson: dsHeaders.trim() || "{}",
+        syncTarget: dsSyncTarget,
+        triggerAgentSlug: dsTriggerAgent || null,
+        enabled: true,
+      });
+      dataSourceDialogRef.current?.close();
+      await refreshAll();
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : "Lỗi kết nối nguồn dữ liệu",
+      );
+    }
+  };
+
+  const handleSyncSourceNow = async (id: string) => {
+    setSyncingSourceId(id);
+    try {
+      await hubApi.syncDataSource(id);
+      await refreshAll();
+    } finally {
+      setSyncingSourceId(null);
+    }
+  };
+
+  const openEditKpiModal = (kpi: BusinessKpiRecord) => {
+    setEditingKpi(kpi);
+    setKpiOrders(kpi.ordersAchieved);
+    setKpiTarget(kpi.ordersTarget);
+    setKpiSpend(kpi.adSpendVnd);
+    setKpiBudget(kpi.adBudgetVnd);
+    setKpiPace(kpi.paceStatus);
+    kpiDialogRef.current?.showModal();
+  };
+
+  const handleSaveKpi = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingKpi) return;
+    await hubApi.updateKpi(editingKpi.businessLine, {
+      ordersAchieved: kpiOrders,
+      ordersTarget: kpiTarget,
+      adSpendVnd: kpiSpend,
+      adBudgetVnd: kpiBudget,
+      paceStatus: kpiPace,
+    });
+    kpiDialogRef.current?.close();
+    await refreshAll();
+  };
+
   const pendingApprovals = approvals.filter((a) => a.status === "pending");
   const agents = overview?.agents ?? [];
   const onlineCount = agents.filter((a) => a.status !== "offline").length;
   const selectedTask = tasks.find((t) => t.id === selectedTaskId) ?? null;
+  const hubBaseUrl = overview?.hubPublicUrl ?? "http://127.0.0.1:3200";
 
   return (
     <div className="app-shell">
@@ -312,9 +566,19 @@ export function App() {
             className={`nav-btn ${activeTab === "org" ? "active" : ""}`}
             onClick={() => setActiveTab("org")}
           >
-            <span>🏛️ Sơ Đồ Nhân Sự AI</span>
+            <span>🏛️ Sơ Đồ & Tạo Agent</span>
             <span style={{ fontSize: "0.75rem", opacity: 0.8 }}>
               {onlineCount}/{agents.length}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`nav-btn ${activeTab === "datasources" ? "active" : ""}`}
+            onClick={() => setActiveTab("datasources")}
+          >
+            <span>🔌 Nguồn Dữ Liệu Thật</span>
+            <span style={{ fontSize: "0.75rem", opacity: 0.8 }}>
+              {dataSources.length}
             </span>
           </button>
           <button
@@ -342,7 +606,7 @@ export function App() {
           <div>
             {overview?.geminiConfigured
               ? "🟢 Gemini 4 Live API đã kích hoạt"
-              : "🟡 Chế độ Định lượng Nội bộ (Chưa điền GEMINI_API_KEY)"}
+              : "🟡 Chế độ Định lượng & Dữ liệu Thật (Chưa điền GEMINI_API_KEY)"}
           </div>
         </div>
       </aside>
@@ -351,12 +615,16 @@ export function App() {
         <header className="topbar">
           <div>
             <h1 style={{ margin: 0, fontSize: "1.45rem" }}>
-              {activeTab === "morning" && "NKI Morning Page — Bức Tranh Điều Hành"}
+              {activeTab === "morning" &&
+                "NKI Morning Page — Bức Tranh Điều Hành"}
               {activeTab === "approvals" &&
                 "Hộp Thư Kiểm Duyệt — 8 Điểm Dừng Bắt Buộc"}
               {activeTab === "workspace" &&
                 "Không Gian Giao Việc & Theo Dõi Agent Trực Tiếp"}
-              {activeTab === "org" && "Sơ Đồ Tổ Chức Đội Ngũ NKI Agents"}
+              {activeTab === "org" &&
+                "Sơ Đồ Tổ Chức & Trình Tạo Agent Không Cần Code"}
+              {activeTab === "datasources" &&
+                "Kết Nối Nguồn Dữ Liệu Thật (Google Sheets · URL · API · Webhook)"}
               {activeTab === "routines" &&
                 "Lịch Chạy Định Kỳ (Cron) & Danh Mục Nghiệp Vụ"}
             </h1>
@@ -369,9 +637,16 @@ export function App() {
             <button
               type="button"
               className="btn"
-              onClick={() => void refreshAll()}
+              onClick={openCreateDataSourceModal}
             >
-              🔄 Làm mới
+              🔌 Nối Dữ Liệu Thật
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={openCreateAgentModal}
+            >
+              🤖 Tạo Agent Mới
             </button>
             <button
               type="button"
@@ -390,9 +665,19 @@ export function App() {
               borderColor: "#fca5a5",
               background: "#fef2f2",
               color: "#991b1b",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
             }}
           >
-            {errorBanner}
+            <span>{errorBanner}</span>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setErrorBanner(null)}
+            >
+              Đóng
+            </button>
           </div>
         )}
 
@@ -402,14 +687,19 @@ export function App() {
             <div className="grid-3">
               <div className="card">
                 <div style={{ color: "var(--text-muted)", fontSize: "0.84rem" }}>
-                  Nhân sự AI Trực tuyến
+                  Nhân sự AI & Nguồn Dữ Liệu
                 </div>
                 <div style={{ fontSize: "1.8rem", fontWeight: 800 }}>
-                  {onlineCount} / {agents.length}
+                  {onlineCount}/{agents.length} Agents · {dataSources.length} Nguồn
                 </div>
-                <div style={{ fontSize: "0.82rem", color: "var(--emerald)" }}>
-                  Tự động điểm danh qua NKI Hub WebSocket
-                </div>
+                <button
+                  type="button"
+                  className="btn"
+                  style={{ marginBlockStart: "0.35rem", padding: "0.3rem 0.65rem" }}
+                  onClick={() => setActiveTab("datasources")}
+                >
+                  Cấu hình Google Sheets / URL →
+                </button>
               </div>
               <div className="card">
                 <div style={{ color: "var(--text-muted)", fontSize: "0.84rem" }}>
@@ -448,9 +738,9 @@ export function App() {
                   className="btn btn-primary"
                   onClick={() =>
                     void handleQuickScenario({
-                      title: "Tổng hợp NKI Morning Page tức thời",
+                      title: "Tổng hợp NKI Morning Page từ dữ liệu hiện tại",
                       description:
-                        "Đọc KPI hiện tại của mảng F&B và Kỹ thuật 3D, xuất báo cáo Morning Page 1 trang kèm đề xuất tối ưu ngân sách hôm nay.",
+                        "Đọc KPI hiện tại và các nguồn dữ liệu đã nối của mảng F&B và Kỹ thuật 3D, xuất báo cáo Morning Page 1 trang kèm đề xuất tối ưu ngân sách hôm nay.",
                       assignedAgentSlug: "morning-report",
                       businessLine: "shared",
                     })
@@ -475,12 +765,12 @@ export function App() {
                     "--label-2": '"Đơn đạt được"',
                     "--label-3": '"Chi tiêu Ads"',
                     "--label-4": '"CPA Thực tế"',
-                    "--label-5": '"Nhịp tiến độ"',
+                    "--label-5": '"Thao tác"',
                   } as React.CSSProperties
                 }
               >
                 <caption id={kpiTableCaptionId}>
-                  1. Bức Tranh Mục Tiêu Tháng (Goal Snapshot — F&B & Kỹ Thuật 3D)
+                  1. Bức Tranh Mục Tiêu Tháng (Có thể đồng bộ tự động từ Google Sheets / Webhook hoặc sửa trực tiếp)
                 </caption>
                 <thead>
                   <tr>
@@ -488,14 +778,16 @@ export function App() {
                     <th>Đơn Đạt Được / Mục Tiêu</th>
                     <th>Chi Tiêu Ads Lũy Kế</th>
                     <th>Chi Phí / Đơn (CPA)</th>
-                    <th>Nhịp Độ</th>
+                    <th>Nhịp Độ & Cập Nhật</th>
                   </tr>
                 </thead>
                 <tbody>
                   {(overview?.kpis ?? []).map((kpi) => {
                     const pct = Math.min(
                       100,
-                      Math.round((kpi.ordersAchieved / kpi.ordersTarget) * 100),
+                      Math.round(
+                        (kpi.ordersAchieved / Math.max(1, kpi.ordersTarget)) * 100,
+                      ),
                     );
                     return (
                       <tr key={kpi.businessLine}>
@@ -520,7 +812,25 @@ export function App() {
                           <strong>{kpi.cpaVnd.toLocaleString("vi-VN")}đ/đơn</strong>
                         </td>
                         <td>
-                          <span className="pill pill-online">{kpi.paceStatus}</span>
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: "0.5rem",
+                              alignItems: "center",
+                            }}
+                          >
+                            <span className="pill pill-online">
+                              {kpi.paceStatus}
+                            </span>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "0.25rem 0.55rem", fontSize: "0.78rem" }}
+                              onClick={() => openEditKpiModal(kpi)}
+                            >
+                              ✏️ Sửa số thật
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -674,7 +984,7 @@ export function App() {
                   marginBlockEnd: "0.5rem",
                 }}
               >
-                ⚡ Kịch bản Tự động hóa Thực chiến 1-Chạm (Click để chạy thử ngay):
+                ⚡ Kịch bản Tự động hóa Thực chiến 1-Chạm (Bạn cũng có thể dán trực tiếp link http://... bất kỳ vào đề bài để Agent tự vào đọc!):
               </div>
               <div style={{ display: "flex", gap: "0.55rem", flexWrap: "wrap" }}>
                 <button
@@ -711,22 +1021,23 @@ export function App() {
                   type="button"
                   className="btn"
                   onClick={() =>
-                    void handleQuickScenario({
-                      title: "Điều phối Chiến dịch Đẩy Doanh Số Tuần Mới",
-                      description:
-                        "Hãy lập kế hoạch đẩy đơn tuần này cho mảng In 3D gia công và giao ngay việc con cho Ad Studio thiết kế mẫu quảng cáo.",
-                      assignedAgentSlug: "cmo",
-                      businessLine: "printing_3d",
-                    })
+                    openNewTaskModal(
+                      "competitor-radar",
+                      "Quét nội dung trực tiếp từ trang Web qua URL",
+                      "Hãy truy cập đường link sau và tóm tắt thông tin chính giúp mình: https://example.com",
+                    )
                   }
                 >
-                  🎯 Giao CMO Điều Phối & Tự Phân Việc Cho Cấp Dưới
+                  🌐 Giao Agent Đọc Thử 1 Trang Web Qua Link URL
                 </button>
               </div>
             </div>
 
             <div className="workspace-split">
-              <div className="card" style={{ overflowY: "auto", maxBlockSize: "680px" }}>
+              <div
+                className="card"
+                style={{ overflowY: "auto", maxBlockSize: "680px" }}
+              >
                 <h3 style={{ marginBlockStart: 0, fontSize: "0.98rem" }}>
                   Danh sách Công việc ({tasks.length})
                 </h3>
@@ -892,7 +1203,7 @@ export function App() {
                         type="text"
                         value={replyInput}
                         onChange={(e) => setReplyInput(e.target.value)}
-                        placeholder="Nhập chỉ đạo tiếp theo hoặc câu hỏi thêm cho Agent này..."
+                        placeholder="Nhập chỉ đạo tiếp theo hoặc dán thêm link URL để Agent đọc..."
                         aria-label="Tin nhắn chỉ đạo tiếp theo"
                         style={{
                           flex: 1,
@@ -913,29 +1224,63 @@ export function App() {
           </>
         )}
 
-        {/* TAB 4: ORG ROSTER */}
+        {/* TAB 4: ORG ROSTER & NO-CODE AGENT BUILDER */}
         {activeTab === "org" && (
           <>
-            {(["marketing", "operations", "custom"] as DepartmentId[]).map(
-              (dept) => {
-                const deptAgents = agents.filter((a) => a.department === dept);
-                if (deptAgents.length === 0) return null;
-                return (
-                  <section key={dept}>
-                    <h2 style={{ fontSize: "1.1rem", marginBlock: "0.25rem 0.75rem" }}>
-                      {DEPARTMENT_LABELS[dept]} ({deptAgents.length} Agents)
-                    </h2>
-                    <div className="grid-3">
-                      {deptAgents.map((ag) => (
-                        <div key={ag.slug} className="card">
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                            }}
-                          >
-                            <div style={{ fontSize: "1.6rem" }}>{ag.avatarEmoji}</div>
+            <div
+              className="card"
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: "1rem",
+                background: "linear-gradient(135deg, #f0f9ff, #eef2ff)",
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700, fontSize: "1.05rem" }}>
+                  🤖 Trình Tạo & Chỉnh Sửa Agent Trực Tiếp Trên Giao Diện Web
+                </div>
+                <div style={{ fontSize: "0.86rem", color: "var(--text-secondary)" }}>
+                  Tạo thêm nhân sự AI mới cho bất kỳ phòng ban nào chỉ trong 30 giây — tự động nạp nóng và hiện Trực tuyến ngay lập tức mà không cần chạm vào code.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={openCreateAgentModal}
+              >
+                ➕ Tạo Agent Mới Ngay
+              </button>
+            </div>
+
+            {(
+              ["executive", "marketing", "operations", "custom"] as DepartmentId[]
+            ).map((dept) => {
+              const deptAgents = agents.filter((a) => a.department === dept);
+              if (deptAgents.length === 0) return null;
+              return (
+                <section key={dept}>
+                  <h2 style={{ fontSize: "1.1rem", marginBlock: "0.25rem 0.75rem" }}>
+                    {DEPARTMENT_LABELS[dept]} ({deptAgents.length} Agents)
+                  </h2>
+                  <div className="grid-3">
+                    {deptAgents.map((ag) => (
+                      <div key={ag.slug} className="card">
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: "0.4rem",
+                          }}
+                        >
+                          <div style={{ fontSize: "1.6rem" }}>{ag.avatarEmoji}</div>
+                          <div style={{ display: "flex", gap: "0.35rem" }}>
+                            {ag.sourceOrigin === "ui" && (
+                              <span className="pill">Tạo trên Web</span>
+                            )}
                             <span
                               className={`pill ${
                                 ag.status === "online"
@@ -948,77 +1293,329 @@ export function App() {
                               {ag.status === "online"
                                 ? "🟢 Trực tuyến"
                                 : ag.status === "busy"
-                                  ? "🟡 Đang chạy việc"
+                                  ? "🟡 Đang chạy"
                                   : "⚪ Ngoại tuyến"}
                             </span>
                           </div>
-                          <h3 style={{ margin: "0.5rem 0 0.15rem" }}>{ag.name}</h3>
-                          <div
-                            style={{
-                              fontSize: "0.83rem",
-                              color: "var(--text-muted)",
-                              marginBlockEnd: "0.5rem",
-                            }}
-                          >
-                            {ag.title} · Báo cáo cho: <code>{ag.reportsTo}</code>
-                          </div>
-                          <p
-                            style={{
-                              fontSize: "0.87rem",
-                              color: "var(--text-secondary)",
-                            }}
-                          >
-                            {ag.description}
-                          </p>
-                          <div
-                            style={{
-                              display: "flex",
-                              flexWrap: "wrap",
-                              gap: "0.35rem",
-                              marginBlock: "0.65rem",
-                            }}
-                          >
-                            {ag.tools.map((tool) => (
-                              <span key={tool} className="pill">
-                                🛠️ {tool}
-                              </span>
-                            ))}
-                          </div>
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              marginBlockStart: "0.75rem",
-                            }}
-                          >
-                            <span
-                              style={{
-                                fontSize: "0.78rem",
-                                color: "var(--text-muted)",
-                              }}
-                            >
-                              Đã chạy: {ag.totalRuns} lượt
+                        </div>
+                        <h3 style={{ margin: "0.5rem 0 0.15rem" }}>{ag.name}</h3>
+                        <div
+                          style={{
+                            fontSize: "0.83rem",
+                            color: "var(--text-muted)",
+                            marginBlockEnd: "0.5rem",
+                          }}
+                        >
+                          {ag.title} · Slug: <code>{ag.slug}</code> · Cấp trên:{" "}
+                          <code>{ag.reportsTo}</code>
+                        </div>
+                        <p
+                          style={{
+                            fontSize: "0.87rem",
+                            color: "var(--text-secondary)",
+                          }}
+                        >
+                          {ag.description}
+                        </p>
+                        <div
+                          style={{
+                            display: "flex",
+                            flexWrap: "wrap",
+                            gap: "0.35rem",
+                            marginBlock: "0.65rem",
+                          }}
+                        >
+                          {ag.tools.map((tool) => (
+                            <span key={tool} className="pill">
+                              🛠️ {tool}
                             </span>
+                          ))}
+                        </div>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: "0.4rem",
+                            flexWrap: "wrap",
+                            marginBlockStart: "0.75rem",
+                          }}
+                        >
+                          <div style={{ display: "flex", gap: "0.4rem" }}>
                             <button
                               type="button"
-                              className="btn btn-primary"
-                              onClick={() => openNewTaskModal(ag.slug)}
+                              className="btn"
+                              onClick={() => openEditAgentModal(ag)}
                             >
-                              Giao việc →
+                              ✏️ Sửa Prompt/Tools
                             </button>
+                            {ag.sourceOrigin === "ui" && (
+                              <button
+                                type="button"
+                                className="btn btn-danger"
+                                onClick={() =>
+                                  void handleDeleteAgent(ag.slug, ag.name)
+                                }
+                              >
+                                🗑️
+                              </button>
+                            )}
                           </div>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() => openNewTaskModal(ag.slug)}
+                          >
+                            Giao việc →
+                          </button>
                         </div>
-                      ))}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              );
+            })}
+          </>
+        )}
+
+        {/* TAB 5: LIVE DATA SOURCES / CONNECTORS */}
+        {activeTab === "datasources" && (
+          <>
+            <div
+              className="card"
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: "1rem",
+                background: "linear-gradient(135deg, #ecfdf5, #f0f9ff)",
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 700, fontSize: "1.05rem" }}>
+                  🔌 Trung Tâm Kết Nối Dữ Liệu Thực Tế Của NKI Corp
+                </div>
+                <div style={{ fontSize: "0.86rem", color: "var(--text-secondary)" }}>
+                  Liên kết trực tiếp <strong>Google Sheets</strong> (chế độ Chia sẻ xem / CSV), <strong>Website đối thủ qua URL</strong>, <strong>REST JSON API</strong> (Pancake, KiotViet, Meta Ads) hoặc tạo cổng <strong>Webhook</strong> đẩy đơn tự động. Mọi Agent có gắn công cụ <code>query_data_source</code> sẽ đọc thẳng dữ liệu thật từ đây!
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={openCreateDataSourceModal}
+              >
+                ➕ Thêm Nguồn Dữ Liệu Thật
+              </button>
+            </div>
+
+            {dataSources.length === 0 ? (
+              <div className="card" style={{ textAlign: "center", padding: "2.5rem" }}>
+                <div style={{ fontSize: "2rem", marginBlockEnd: "0.5rem" }}>📡</div>
+                <h3 style={{ margin: "0 0 0.4rem" }}>
+                  Chưa có nguồn dữ liệu ngoài nào được kết nối
+                </h3>
+                <p
+                  style={{
+                    color: "var(--text-secondary)",
+                    maxInlineSize: "560px",
+                    margin: "0 auto 1rem",
+                    fontSize: "0.9rem",
+                  }}
+                >
+                  Bấm nút bên dưới để dán link Google Sheet đơn hàng/bảng giá, link Website cần theo dõi hoặc tạo Webhook nhận đơn tự động.
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={openCreateDataSourceModal}
+                >
+                  🔌 Kết nối Nguồn Đầu Tiên
+                </button>
+              </div>
+            ) : (
+              <div className="grid-2">
+                {dataSources.map((ds) => (
+                  <div key={ds.id} className="card">
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        gap: "0.5rem",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span className="pill">
+                        {DATA_SOURCE_TYPE_LABELS[ds.sourceType]}
+                      </span>
+                      <span
+                        className={`pill ${
+                          ds.lastStatus === "ok"
+                            ? "pill-online"
+                            : ds.lastStatus === "error"
+                              ? "pill-critical"
+                              : "pill-offline"
+                        }`}
+                      >
+                        {ds.lastStatus === "ok"
+                          ? `🟢 Đã đồng bộ (${ds.rowCount} mục)`
+                          : ds.lastStatus === "error"
+                            ? "🔴 Lỗi đồng bộ"
+                            : "⏳ Chờ dữ liệu"}
+                      </span>
                     </div>
-                  </section>
-                );
-              },
+
+                    <h3 style={{ margin: "0.55rem 0 0.2rem" }}>{ds.name}</h3>
+                    <div
+                      style={{
+                        fontSize: "0.82rem",
+                        color: "var(--text-muted)",
+                        marginBlockEnd: "0.5rem",
+                        wordBreak: "break-all",
+                      }}
+                    >
+                      Slug: <code>{ds.slug}</code> ·{" "}
+                      {ds.sourceType === "incoming_webhook" ? (
+                        <>
+                          Endpoint nhận POST:{" "}
+                          <code>
+                            {hubBaseUrl}/api/webhooks/{ds.slug}
+                          </code>
+                        </>
+                      ) : (
+                        <>
+                          URL: <code>{ds.url}</code>
+                        </>
+                      )}
+                    </div>
+
+                    {ds.lastError && (
+                      <div
+                        style={{
+                          padding: "0.55rem 0.75rem",
+                          borderRadius: "8px",
+                          background: "#fef2f2",
+                          color: "#991b1b",
+                          fontSize: "0.83rem",
+                          marginBlockEnd: "0.6rem",
+                        }}
+                      >
+                        Lỗi: {ds.lastError}
+                      </div>
+                    )}
+
+                    {ds.cachedPreview && (
+                      <div
+                        style={{
+                          padding: "0.65rem 0.8rem",
+                          borderRadius: "8px",
+                          background: "var(--bg-subtle)",
+                          fontSize: "0.84rem",
+                          marginBlockEnd: "0.6rem",
+                        }}
+                      >
+                        <strong>Dữ liệu mới nhất:</strong> {ds.cachedPreview}
+                        {ds.cachedDataJson && (
+                          <details style={{ marginBlockStart: "0.4rem" }}>
+                            <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                              Xem dữ liệu thô đã kéo về
+                            </summary>
+                            <pre
+                              style={{
+                                maxBlockSize: "200px",
+                                overflow: "auto",
+                                background: "#0f172a",
+                                color: "#e2e8f0",
+                                padding: "0.6rem",
+                                borderRadius: "6px",
+                                fontSize: "0.75rem",
+                              }}
+                            >
+                              {JSON.stringify(
+                                JSON.parse(ds.cachedDataJson),
+                                null,
+                                2,
+                              )}
+                            </pre>
+                          </details>
+                        )}
+                      </div>
+                    )}
+
+                    <div
+                      style={{
+                        display: "flex",
+                        gap: "0.5rem",
+                        flexWrap: "wrap",
+                        marginBlockStart: "0.6rem",
+                      }}
+                    >
+                      {ds.sourceType !== "incoming_webhook" ? (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={syncingSourceId === ds.id}
+                          onClick={() => void handleSyncSourceNow(ds.id)}
+                        >
+                          {syncingSourceId === ds.id
+                            ? "⏳ Đang kéo dữ liệu..."
+                            : "🔄 Đồng Bộ Ngay"}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          onClick={async () => {
+                            await hubApi.sendTestWebhook(ds.slug, {
+                              event: "new_order",
+                              businessLine:
+                                ds.businessLine === "shared"
+                                  ? "fnb"
+                                  : ds.businessLine,
+                              addOrders: 1,
+                              customerNote:
+                                "Đơn đẩy tự động qua Webhook vào NKI Hub",
+                            });
+                            await refreshAll();
+                          }}
+                        >
+                          🧪 Bắn Thử Webhook (+1 Đơn Thật)
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() =>
+                          openNewTaskModal(
+                            ds.triggerAgentSlug || "morning-report",
+                            `Phân tích nguồn dữ liệu '${ds.name}'`,
+                            `Hãy dùng công cụ query_data_source đọc dữ liệu mới nhất từ nguồn slug="${ds.slug}" (${ds.name}) và lập báo cáo phân tích chi tiết.`,
+                          )
+                        }
+                      >
+                        💬 Giao Agent Phân Tích
+                      </button>
+
+                      <button
+                        type="button"
+                        className="btn btn-danger"
+                        onClick={async () => {
+                          await hubApi.deleteDataSource(ds.id);
+                          await refreshAll();
+                        }}
+                      >
+                        🗑️ Xóa
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
           </>
         )}
 
-        {/* TAB 5: ROUTINES & CATALOG */}
+        {/* TAB 6: ROUTINES & CATALOG */}
         {activeTab === "routines" && (
           <>
             <div className="grid-3">
@@ -1054,7 +1651,13 @@ export function App() {
                   <p style={{ fontSize: "0.86rem", color: "var(--text-secondary)" }}>
                     {rt.prompt}
                   </p>
-                  <div style={{ display: "flex", gap: "0.5rem", marginBlockStart: "0.75rem" }}>
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: "0.5rem",
+                      marginBlockStart: "0.75rem",
+                    }}
+                  >
                     <button
                       type="button"
                       className="btn btn-primary"
@@ -1099,7 +1702,7 @@ export function App() {
                 }
               >
                 <caption id={partsTableCaptionId}>
-                  Kho Phụ Linh Kiện & Nhựa In 3D NKI (Dữ liệu thật dùng cho Agent Tra cứu)
+                  Kho Phụ Linh Kiện & Nhựa In 3D NKI
                 </caption>
                 <thead>
                   <tr>
@@ -1133,7 +1736,7 @@ export function App() {
         )}
       </main>
 
-      {/* MODAL 1: GIAO VIỆC MỚI (Native <dialog> theo chuẩn Modern Web Guidance) */}
+      {/* MODAL 1: GIAO VIỆC MỚI */}
       <dialog ref={newTaskDialogRef} aria-labelledby={newTaskTitleId}>
         <h1 id={newTaskTitleId} style={{ margin: 0, fontSize: "1.2rem" }}>
           Giao Việc Mới Cho NKI Agent
@@ -1148,7 +1751,7 @@ export function App() {
               required
               value={newTaskTitle}
               onChange={(e) => setNewTaskTitle(e.target.value)}
-              placeholder="VD: Báo giá in 15 gá kẹp cảm biến nhựa ASA ngoài trời"
+              placeholder="VD: Đọc bảng giá đối thủ từ link URL và đề xuất gói phản công"
             />
           </div>
           <div className="form-field">
@@ -1183,7 +1786,9 @@ export function App() {
               <select
                 id="task-prio-select"
                 value={newTaskPriority}
-                onChange={(e) => setNewTaskPriority(e.target.value as TaskPriority)}
+                onChange={(e) =>
+                  setNewTaskPriority(e.target.value as TaskPriority)
+                }
               >
                 <option value="normal">Bình thường</option>
                 <option value="high">Cao</option>
@@ -1192,14 +1797,16 @@ export function App() {
             </div>
           </div>
           <div className="form-field">
-            <label htmlFor="task-desc-input">Đề bài & Thông tin chi tiết</label>
+            <label htmlFor="task-desc-input">
+              Đề bài & Link dữ liệu (Có thể dán trực tiếp link https://... vào đây)
+            </label>
             <textarea
               id="task-desc-input"
               rows={4}
               required
               value={newTaskDesc}
               onChange={(e) => setNewTaskDesc(e.target.value)}
-              placeholder="Mô tả mục tiêu, số lượng, thông số file 3D hoặc yêu cầu chiến dịch..."
+              placeholder="Mô tả chi tiết yêu cầu hoặc dán đường link trang web / Google Sheet cần Agent đọc..."
             />
           </div>
           <div
@@ -1224,7 +1831,7 @@ export function App() {
         </form>
       </dialog>
 
-      {/* MODAL 2: PHÊ DUYỆT 8 ĐIỂM DỪNG (Native <dialog> theo chuẩn Modern Web Guidance) */}
+      {/* MODAL 2: PHÊ DUYỆT 8 ĐIỂM DỪNG */}
       <dialog ref={approvalDialogRef} aria-labelledby={approvalDialogTitleId}>
         <h1 id={approvalDialogTitleId} style={{ margin: 0, fontSize: "1.2rem" }}>
           Quyết Định Phê Duyệt Của Ban Giám Đốc
@@ -1288,6 +1895,476 @@ export function App() {
             </div>
           </>
         )}
+      </dialog>
+
+      {/* MODAL 3: TRÌNH TẠO / CHỈNH SỬA AGENT TRỰC TIẾP TRÊN WEB UI */}
+      <dialog ref={agentBuilderDialogRef} aria-labelledby={agentDialogTitleId}>
+        <h1 id={agentDialogTitleId} style={{ margin: 0, fontSize: "1.2rem" }}>
+          {editingAgentMode === "create"
+            ? "🤖 Tạo Agent Tự Động Hóa Mới"
+            : `✏️ Chỉnh Sửa Cấu Hình Agent: ${agSlug}`}
+        </h1>
+        <form onSubmit={(e) => void handleSaveAgent(e)}>
+          <div className="grid-2" style={{ gridTemplateColumns: "84px 1fr" }}>
+            <div className="form-field">
+              <label htmlFor="ag-emoji">Icon</label>
+              <input
+                id="ag-emoji"
+                type="text"
+                value={agEmoji}
+                onChange={(e) => setAgEmoji(e.target.value)}
+              />
+            </div>
+            <div className="form-field">
+              <label htmlFor="ag-name">Tên hiển thị Agent</label>
+              <input
+                id="ag-name"
+                type="text"
+                autoFocus
+                required
+                value={agName}
+                onChange={(e) => {
+                  setAgName(e.target.value);
+                  if (editingAgentMode === "create") {
+                    setAgSlug(slugifyVi(e.target.value));
+                  }
+                }}
+                placeholder="VD: Trợ Lý Kho Shopee 3D"
+              />
+            </div>
+          </div>
+
+          <div className="grid-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            <div className="form-field">
+              <label htmlFor="ag-slug">Mã định danh (slug)</label>
+              <input
+                id="ag-slug"
+                type="text"
+                required
+                disabled={editingAgentMode === "edit"}
+                value={agSlug}
+                onChange={(e) => setAgSlug(slugifyVi(e.target.value))}
+                placeholder="tro-ly-kho-shopee-3d"
+              />
+            </div>
+            <div className="form-field">
+              <label htmlFor="ag-title">Chức danh chuyên môn</label>
+              <input
+                id="ag-title"
+                type="text"
+                required
+                value={agTitle}
+                onChange={(e) => setAgTitle(e.target.value)}
+                placeholder="VD: Kiểm soát Đơn & Đánh giá Sàn"
+              />
+            </div>
+          </div>
+
+          <div className="grid-3" style={{ gridTemplateColumns: "1fr 1fr 1fr" }}>
+            <div className="form-field">
+              <label htmlFor="ag-dept">Phòng ban</label>
+              <select
+                id="ag-dept"
+                value={agDept}
+                onChange={(e) => setAgDept(e.target.value as DepartmentId)}
+              >
+                <option value="marketing">Marketing Đa Kênh</option>
+                <option value="operations">Vận Hành F&B & 3D</option>
+                <option value="executive">Ban Điều Hành</option>
+                <option value="custom">Phòng Chuyên Biệt</option>
+              </select>
+            </div>
+            <div className="form-field">
+              <label htmlFor="ag-line">Mảng phụ trách</label>
+              <select
+                id="ag-line"
+                value={agLine}
+                onChange={(e) => setAgLine(e.target.value as BusinessLine)}
+              >
+                <option value="shared">Liên mảng</option>
+                <option value="fnb">F&B Trà Thái</option>
+                <option value="printing_3d">Kỹ thuật 3D</option>
+              </select>
+            </div>
+            <div className="form-field">
+              <label htmlFor="ag-model">Model Gemini 4</label>
+              <select
+                id="ag-model"
+                value={agModel}
+                onChange={(e) => setAgModel(e.target.value)}
+              >
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                <option value="gemini-4-argon">gemini-4-argon</option>
+                <option value="gemini-4-neon">gemini-4-neon</option>
+                <option value="gemini-4-carbon">gemini-4-carbon</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="ag-desc">Mô tả tóm tắt vai trò</label>
+            <input
+              id="ag-desc"
+              type="text"
+              required
+              value={agDesc}
+              onChange={(e) => setAgDesc(e.target.value)}
+              placeholder="Mô tả ngắn gọn công việc hàng ngày của Agent này..."
+            />
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="ag-prompt">
+              Hướng dẫn nghiệp vụ chi tiết (System Prompt)
+            </label>
+            <textarea
+              id="ag-prompt"
+              rows={5}
+              required
+              value={agPrompt}
+              onChange={(e) => setAgPrompt(e.target.value)}
+            />
+          </div>
+
+          <div className="form-field">
+            <label>Bộ công cụ được cấp quyền cho Agent</label>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "1fr 1fr",
+                gap: "0.4rem",
+                background: "var(--bg-subtle)",
+                padding: "0.75rem",
+                borderRadius: "8px",
+                border: "1px solid var(--border)",
+              }}
+            >
+              {AVAILABLE_AGENT_TOOLS.map((t) => (
+                <label
+                  key={t.name}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "0.45rem",
+                    fontSize: "0.81rem",
+                    fontWeight: 500,
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={agTools.includes(t.name)}
+                    onChange={() => toggleAgentTool(t.name)}
+                  />
+                  <span>{t.label}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "flex-end",
+              gap: "0.6rem",
+            }}
+          >
+            <button
+              type="button"
+              className="btn"
+              onClick={() => agentBuilderDialogRef.current?.close()}
+            >
+              Hủy
+            </button>
+            <button type="submit" className="btn btn-primary">
+              💾 Lưu & Đưa Lên Hub Ngay
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* MODAL 4: KẾT NỐI NGUỒN DỮ LIỆU THẬT */}
+      <dialog
+        ref={dataSourceDialogRef}
+        aria-labelledby={dataSourceDialogTitleId}
+      >
+        <h1
+          id={dataSourceDialogTitleId}
+          style={{ margin: 0, fontSize: "1.2rem" }}
+        >
+          🔌 Kết Nối Nguồn Dữ Liệu Thật Mới
+        </h1>
+        <form onSubmit={(e) => void handleCreateDataSource(e)}>
+          <div className="form-field">
+            <label htmlFor="ds-type">Loại nguồn dữ liệu</label>
+            <select
+              id="ds-type"
+              value={dsType}
+              onChange={(e) => setDsType(e.target.value as DataSourceType)}
+            >
+              <option value="google_sheets_csv">
+                📊 Google Sheets (Dán link trang tính bất kỳ có quyền xem)
+              </option>
+              <option value="webpage_url">
+                🌐 Trang Web / URL Đối thủ / Bảng giá công khai
+              </option>
+              <option value="rest_json_api">
+                🔌 REST JSON API (Pancake, KiotViet, Facebook Ads API...)
+              </option>
+              <option value="incoming_webhook">
+                ⚡ Incoming Webhook (Tạo link nhận đơn tự động đẩy về Hub)
+              </option>
+            </select>
+          </div>
+
+          <div className="grid-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            <div className="form-field">
+              <label htmlFor="ds-name">Tên nguồn hiển thị</label>
+              <input
+                id="ds-name"
+                type="text"
+                autoFocus
+                required
+                value={dsName}
+                onChange={(e) => {
+                  setDsName(e.target.value);
+                  setDsSlug(slugifyVi(e.target.value));
+                }}
+                placeholder="VD: Sheet Theo Dõi Đơn & Ads Tháng 12"
+              />
+            </div>
+            <div className="form-field">
+              <label htmlFor="ds-slug">Mã slug cho Agent gọi</label>
+              <input
+                id="ds-slug"
+                type="text"
+                required
+                value={dsSlug}
+                onChange={(e) => setDsSlug(slugifyVi(e.target.value))}
+                placeholder="sheet-don-thang-12"
+              />
+            </div>
+          </div>
+
+          {dsType !== "incoming_webhook" ? (
+            <div className="form-field">
+              <label htmlFor="ds-url">
+                {dsType === "google_sheets_csv"
+                  ? "Đường link Google Sheets (Mở quyền 'Bất kỳ ai có liên kết đều có thể xem')"
+                  : "Đường dẫn URL (https://...)"}
+              </label>
+              <input
+                id="ds-url"
+                type="url"
+                required
+                value={dsUrl}
+                onChange={(e) => setDsUrl(e.target.value)}
+                placeholder={
+                  dsType === "google_sheets_csv"
+                    ? "https://docs.google.com/spreadsheets/d/.../edit#gid=0"
+                    : "https://..."
+                }
+              />
+            </div>
+          ) : (
+            <div
+              style={{
+                background: "var(--bg-subtle)",
+                padding: "0.75rem",
+                borderRadius: "8px",
+                fontSize: "0.84rem",
+                marginBlockEnd: "0.85rem",
+              }}
+            >
+              Sau khi tạo, bạn sẽ nhận ngay đường dẫn:{" "}
+              <code>
+                {hubBaseUrl}/api/webhooks/{dsSlug || "ten-slug"}
+              </code>{" "}
+              để dán vào Google Apps Script, Make, n8n, Zapier hoặc phần mềm bán hàng.
+            </div>
+          )}
+
+          {dsType === "rest_json_api" && (
+            <div className="grid-2" style={{ gridTemplateColumns: "120px 1fr" }}>
+              <div className="form-field">
+                <label htmlFor="ds-method">HTTP Method</label>
+                <select
+                  id="ds-method"
+                  value={dsMethod}
+                  onChange={(e) =>
+                    setDsMethod(e.target.value as "GET" | "POST")
+                  }
+                >
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                </select>
+              </div>
+              <div className="form-field">
+                <label htmlFor="ds-headers">Headers JSON (Token / API Key)</label>
+                <input
+                  id="ds-headers"
+                  type="text"
+                  value={dsHeaders}
+                  onChange={(e) => setDsHeaders(e.target.value)}
+                  placeholder='{"Authorization": "Bearer YOUR_TOKEN"}'
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="grid-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            <div className="form-field">
+              <label htmlFor="ds-sync-target">Ánh xạ tự động vào KPI?</label>
+              <select
+                id="ds-sync-target"
+                value={dsSyncTarget}
+                onChange={(e) =>
+                  setDsSyncTarget(e.target.value as DataSourceSyncTarget)
+                }
+              >
+                <option value="none">
+                  Lưu làm kho dữ liệu cho Agent đọc
+                </option>
+                <option value="kpis">
+                  Đồng bộ thẳng vào bảng KPI Morning Page
+                </option>
+              </select>
+            </div>
+            <div className="form-field">
+              <label htmlFor="ds-trigger-agent">
+                Agent phụ trách chính (Tự kích hoạt khi có Webhook)
+              </label>
+              <select
+                id="ds-trigger-agent"
+                value={dsTriggerAgent}
+                onChange={(e) => setDsTriggerAgent(e.target.value)}
+              >
+                <option value="">-- Không tự kích hoạt --</option>
+                {agents.map((a) => (
+                  <option key={a.slug} value={a.slug}>
+                    {a.avatarEmoji} {a.name} ({a.slug})
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {dsSyncTarget === "kpis" && (
+            <div
+              style={{
+                fontSize: "0.8rem",
+                color: "var(--text-secondary)",
+                background: "#f0fdf4",
+                padding: "0.65rem",
+                borderRadius: "8px",
+                marginBlockEnd: "0.8rem",
+              }}
+            >
+              💡 <strong>Mẹo cột Google Sheet đồng bộ KPI:</strong> Đặt tên các cột đầu tiên là{" "}
+              <code>business_line</code> (điền <code>fnb</code> hoặc <code>3d</code>),{" "}
+              <code>orders_achieved</code>, <code>orders_target</code>,{" "}
+              <code>ad_spend_vnd</code>, <code>ad_budget_vnd</code>,{" "}
+              <code>pace_status</code>.
+            </div>
+          )}
+
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "flex-end",
+              gap: "0.6rem",
+            }}
+          >
+            <button
+              type="button"
+              className="btn"
+              onClick={() => dataSourceDialogRef.current?.close()}
+            >
+              Hủy
+            </button>
+            <button type="submit" className="btn btn-primary">
+              🔌 Lưu & Đồng Bộ Ngay
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* MODAL 5: CẬP NHẬT NHANH SỐ LIỆU KPI THẬT */}
+      <dialog ref={kpiDialogRef} aria-labelledby={kpiDialogTitleId}>
+        <h1 id={kpiDialogTitleId} style={{ margin: 0, fontSize: "1.2rem" }}>
+          ✏️ Cập Nhật Số Liệu KPI Thực Tế: {editingKpi?.label}
+        </h1>
+        <form onSubmit={(e) => void handleSaveKpi(e)}>
+          <div className="grid-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            <div className="form-field">
+              <label htmlFor="kpi-orders">Số đơn thực đạt</label>
+              <input
+                id="kpi-orders"
+                type="number"
+                autoFocus
+                value={kpiOrders}
+                onChange={(e) => setKpiOrders(Number(e.target.value))}
+              />
+            </div>
+            <div className="form-field">
+              <label htmlFor="kpi-target">Mục tiêu đơn tháng</label>
+              <input
+                id="kpi-target"
+                type="number"
+                value={kpiTarget}
+                onChange={(e) => setKpiTarget(Number(e.target.value))}
+              />
+            </div>
+          </div>
+          <div className="grid-2" style={{ gridTemplateColumns: "1fr 1fr" }}>
+            <div className="form-field">
+              <label htmlFor="kpi-spend">Chi tiêu Ads thực tế (VNĐ)</label>
+              <input
+                id="kpi-spend"
+                type="number"
+                value={kpiSpend}
+                onChange={(e) => setKpiSpend(Number(e.target.value))}
+              />
+            </div>
+            <div className="form-field">
+              <label htmlFor="kpi-budget">Ngân sách tháng (VNĐ)</label>
+              <input
+                id="kpi-budget"
+                type="number"
+                value={kpiBudget}
+                onChange={(e) => setKpiBudget(Number(e.target.value))}
+              />
+            </div>
+          </div>
+          <div className="form-field">
+            <label htmlFor="kpi-pace">Đánh giá nhịp tiến độ</label>
+            <input
+              id="kpi-pace"
+              type="text"
+              value={kpiPace}
+              onChange={(e) => setKpiPace(e.target.value)}
+            />
+          </div>
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "flex-end",
+              gap: "0.6rem",
+            }}
+          >
+            <button
+              type="button"
+              className="btn"
+              onClick={() => kpiDialogRef.current?.close()}
+            >
+              Hủy
+            </button>
+            <button type="submit" className="btn btn-primary">
+              Lưu Số Liệu Thật
+            </button>
+          </div>
+        </form>
       </dialog>
     </div>
   );

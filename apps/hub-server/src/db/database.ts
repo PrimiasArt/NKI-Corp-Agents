@@ -10,13 +10,16 @@ import type {
   ApprovalStatus,
   BusinessKpiRecord,
   BusinessLine,
+  CreateDataSourceInput,
   CreateRoutineInput,
   CreateTaskInput,
+  DataSourceRecord,
   ProfitProposalItem,
   RoutineRecord,
   TaskMessageRecord,
   TaskRecord,
   TaskStatus,
+  UpsertAgentUiInput,
 } from "@nki/protocol";
 
 export class HubDatabase {
@@ -47,13 +50,37 @@ export class HubDatabase {
         avatar_emoji TEXT NOT NULL DEFAULT '🤖',
         model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
         description TEXT NOT NULL,
+        system_prompt TEXT NOT NULL DEFAULT '',
         tools_json TEXT NOT NULL DEFAULT '[]',
         routines_json TEXT NOT NULL DEFAULT '[]',
+        source_origin TEXT NOT NULL DEFAULT 'code',
+        is_customized INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'offline',
         active_task_id TEXT,
         total_runs INTEGER NOT NULL DEFAULT 0,
         total_tokens INTEGER NOT NULL DEFAULT 0,
         last_seen_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS data_sources (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        source_type TEXT NOT NULL,
+        business_line TEXT NOT NULL DEFAULT 'shared',
+        url TEXT NOT NULL DEFAULT '',
+        method TEXT NOT NULL DEFAULT 'GET',
+        headers_json TEXT NOT NULL DEFAULT '{}',
+        sync_target TEXT NOT NULL DEFAULT 'none',
+        trigger_agent_slug TEXT,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_synced_at TEXT,
+        last_status TEXT NOT NULL DEFAULT 'never',
+        last_error TEXT,
+        cached_preview TEXT,
+        cached_data_json TEXT,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS tasks (
@@ -138,6 +165,27 @@ export class HubDatabase {
         created_at TEXT NOT NULL
       );
     `);
+
+    // Tự động nâng cấp bảng agents nếu file SQLite cũ đã tồn tại từ bản V1
+    const agentCols = this.sqlite
+      .prepare("PRAGMA table_info(agents)")
+      .all() as Array<{ name: string }>;
+    const colNames = new Set(agentCols.map((c) => c.name));
+    if (!colNames.has("system_prompt")) {
+      this.sqlite.exec(
+        "ALTER TABLE agents ADD COLUMN system_prompt TEXT NOT NULL DEFAULT '';",
+      );
+    }
+    if (!colNames.has("source_origin")) {
+      this.sqlite.exec(
+        "ALTER TABLE agents ADD COLUMN source_origin TEXT NOT NULL DEFAULT 'code';",
+      );
+    }
+    if (!colNames.has("is_customized")) {
+      this.sqlite.exec(
+        "ALTER TABLE agents ADD COLUMN is_customized INTEGER NOT NULL DEFAULT 0;",
+      );
+    }
   }
 
   private seedDefaults(): void {
@@ -263,49 +311,67 @@ export class HubDatabase {
   }
 
   // --------------------------------------------------------------------------
-  // Agents
+  // Agents (Both Code-Registered & Web-UI Dynamic Agents)
   // --------------------------------------------------------------------------
 
   upsertAgentManifest(manifest: AgentManifest, online = true): AgentRecord {
     const now = new Date().toISOString();
-    this.sqlite
-      .prepare(
-        `
-        INSERT INTO agents (
-          slug, name, title, department, business_line, reports_to,
-          avatar_emoji, model, description, tools_json, routines_json,
-          status, last_seen_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(slug) DO UPDATE SET
-          name = excluded.name,
-          title = excluded.title,
-          department = excluded.department,
-          business_line = excluded.business_line,
-          reports_to = excluded.reports_to,
-          avatar_emoji = excluded.avatar_emoji,
-          model = excluded.model,
-          description = excluded.description,
-          tools_json = excluded.tools_json,
-          routines_json = excluded.routines_json,
-          status = CASE WHEN agents.status = 'busy' THEN 'busy' ELSE excluded.status END,
-          last_seen_at = excluded.last_seen_at
-      `,
-      )
-      .run(
-        manifest.slug,
-        manifest.name,
-        manifest.title,
-        manifest.department,
-        manifest.businessLine,
-        manifest.reportsTo,
-        manifest.avatarEmoji,
-        manifest.model,
-        manifest.description,
-        JSON.stringify(manifest.tools),
-        JSON.stringify(manifest.defaultRoutines),
-        online ? "online" : "offline",
-        now,
-      );
+    const existing = this.getAgent(manifest.slug);
+
+    if (existing && (existing.isCustomized || existing.sourceOrigin === "ui")) {
+      // Bảo toàn chỉnh sửa trên Web UI của người dùng, chỉ cập nhật trạng thái kết nối
+      this.sqlite
+        .prepare(
+          `
+          UPDATE agents
+          SET status = CASE WHEN status = 'busy' THEN 'busy' ELSE ? END,
+              last_seen_at = ?
+          WHERE slug = ?
+        `,
+        )
+        .run(online ? "online" : "offline", now, manifest.slug);
+    } else {
+      this.sqlite
+        .prepare(
+          `
+          INSERT INTO agents (
+            slug, name, title, department, business_line, reports_to,
+            avatar_emoji, model, description, system_prompt, tools_json,
+            routines_json, source_origin, is_customized, status, last_seen_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'code', 0, ?, ?)
+          ON CONFLICT(slug) DO UPDATE SET
+            name = excluded.name,
+            title = excluded.title,
+            department = excluded.department,
+            business_line = excluded.business_line,
+            reports_to = excluded.reports_to,
+            avatar_emoji = excluded.avatar_emoji,
+            model = excluded.model,
+            description = excluded.description,
+            system_prompt = excluded.system_prompt,
+            tools_json = excluded.tools_json,
+            routines_json = excluded.routines_json,
+            status = CASE WHEN agents.status = 'busy' THEN 'busy' ELSE excluded.status END,
+            last_seen_at = excluded.last_seen_at
+        `,
+        )
+        .run(
+          manifest.slug,
+          manifest.name,
+          manifest.title,
+          manifest.department,
+          manifest.businessLine,
+          manifest.reportsTo,
+          manifest.avatarEmoji,
+          manifest.model,
+          manifest.description,
+          manifest.systemPrompt ?? "",
+          JSON.stringify(manifest.tools),
+          JSON.stringify(manifest.defaultRoutines),
+          online ? "online" : "offline",
+          now,
+        );
+    }
 
     for (const r of manifest.defaultRoutines) {
       this.sqlite
@@ -339,6 +405,72 @@ export class HubDatabase {
     }
 
     return this.getAgent(manifest.slug)!;
+  }
+
+  upsertUiAgent(input: UpsertAgentUiInput, workerConnected: boolean): AgentRecord {
+    const now = new Date().toISOString();
+    const existing = this.getAgent(input.slug);
+    const origin = existing ? existing.sourceOrigin : "ui";
+    const status = existing?.status === "busy" ? "busy" : workerConnected ? "online" : "offline";
+
+    this.sqlite
+      .prepare(
+        `
+        INSERT INTO agents (
+          slug, name, title, department, business_line, reports_to,
+          avatar_emoji, model, description, system_prompt, tools_json,
+          routines_json, source_origin, is_customized, status, last_seen_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 1, ?, ?)
+        ON CONFLICT(slug) DO UPDATE SET
+          name = excluded.name,
+          title = excluded.title,
+          department = excluded.department,
+          business_line = excluded.business_line,
+          reports_to = excluded.reports_to,
+          avatar_emoji = excluded.avatar_emoji,
+          model = excluded.model,
+          description = excluded.description,
+          system_prompt = excluded.system_prompt,
+          tools_json = excluded.tools_json,
+          is_customized = 1,
+          status = excluded.status,
+          last_seen_at = excluded.last_seen_at
+      `,
+      )
+      .run(
+        input.slug,
+        input.name,
+        input.title,
+        input.department,
+        input.businessLine,
+        input.reportsTo,
+        input.avatarEmoji,
+        input.model,
+        input.description,
+        input.systemPrompt,
+        JSON.stringify(input.tools),
+        origin,
+        status,
+        now,
+      );
+
+    return this.getAgent(input.slug)!;
+  }
+
+  deleteAgent(slug: string): boolean {
+    const existing = this.getAgent(slug);
+    if (!existing) return false;
+    this.sqlite.prepare("DELETE FROM routines WHERE agent_slug = ?").run(slug);
+    this.sqlite.prepare("DELETE FROM agents WHERE slug = ?").run(slug);
+    return true;
+  }
+
+  markAllAgentsOnline(slugs: string[]): void {
+    const now = new Date().toISOString();
+    const stmt = this.sqlite.prepare(
+      "UPDATE agents SET status = CASE WHEN status = 'busy' THEN 'busy' ELSE 'online' END, last_seen_at = ? WHERE slug = ?",
+    );
+    for (const s of slugs) stmt.run(now, s);
   }
 
   markAgentsOffline(slugs?: string[]): void {
@@ -417,13 +549,164 @@ export class HubDatabase {
       avatarEmoji: String(row.avatar_emoji),
       model: String(row.model),
       description: String(row.description),
+      systemPrompt: String(row.system_prompt ?? ""),
       tools: JSON.parse(String(row.tools_json || "[]")),
       defaultRoutines: JSON.parse(String(row.routines_json || "[]")),
+      sourceOrigin: (row.source_origin === "ui" ? "ui" : "code") as "code" | "ui",
+      isCustomized: Boolean(row.is_customized),
       status: row.status as AgentRecord["status"],
       activeTaskId: row.active_task_id ? String(row.active_task_id) : null,
       totalRuns: Number(row.total_runs ?? 0),
       totalTokens: Number(row.total_tokens ?? 0),
       lastSeenAt: row.last_seen_at ? String(row.last_seen_at) : null,
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // Real External Data Sources (Google Sheets, URL, REST API, Webhook)
+  // --------------------------------------------------------------------------
+
+  createDataSource(input: CreateDataSourceInput): DataSourceRecord {
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    this.sqlite
+      .prepare(
+        `
+        INSERT INTO data_sources (
+          id, slug, name, source_type, business_line, url, method,
+          headers_json, sync_target, trigger_agent_slug, enabled,
+          last_status, row_count, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'never', 0, ?)
+      `,
+      )
+      .run(
+        id,
+        input.slug,
+        input.name,
+        input.sourceType,
+        input.businessLine,
+        input.url,
+        input.method,
+        input.headersJson,
+        input.syncTarget,
+        input.triggerAgentSlug ?? null,
+        input.enabled ? 1 : 0,
+        now,
+      );
+    return this.getDataSource(id)!;
+  }
+
+  getDataSource(id: string): DataSourceRecord | null {
+    const row = this.sqlite
+      .prepare("SELECT * FROM data_sources WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapDataSourceRow(row) : null;
+  }
+
+  getDataSourceBySlug(slug: string): DataSourceRecord | null {
+    const row = this.sqlite
+      .prepare("SELECT * FROM data_sources WHERE slug = ?")
+      .get(slug) as Record<string, unknown> | undefined;
+    return row ? this.mapDataSourceRow(row) : null;
+  }
+
+  listDataSources(): DataSourceRecord[] {
+    const rows = this.sqlite
+      .prepare("SELECT * FROM data_sources ORDER BY created_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDataSourceRow(r));
+  }
+
+  updateDataSourceSync(
+    id: string,
+    result: {
+      status: "ok" | "error";
+      error?: string | null;
+      preview?: string | null;
+      data?: unknown;
+      rowCount?: number;
+    },
+  ): DataSourceRecord | null {
+    const now = new Date().toISOString();
+    const existing = this.getDataSource(id);
+    if (!existing) return null;
+
+    this.sqlite
+      .prepare(
+        `
+        UPDATE data_sources
+        SET last_synced_at = ?,
+            last_status = ?,
+            last_error = ?,
+            cached_preview = ?,
+            cached_data_json = ?,
+            row_count = ?
+        WHERE id = ?
+      `,
+      )
+      .run(
+        now,
+        result.status,
+        result.error ?? null,
+        result.preview !== undefined ? result.preview : existing.cachedPreview,
+        result.data !== undefined
+          ? JSON.stringify(result.data)
+          : existing.cachedDataJson,
+        result.rowCount !== undefined ? result.rowCount : existing.rowCount,
+        id,
+      );
+
+    return this.getDataSource(id);
+  }
+
+  appendWebhookPayload(slug: string, payload: unknown): DataSourceRecord | null {
+    const existing = this.getDataSourceBySlug(slug);
+    if (!existing || existing.sourceType !== "incoming_webhook") return null;
+
+    const history = existing.cachedDataJson
+      ? (JSON.parse(existing.cachedDataJson) as unknown[])
+      : [];
+    const nextList = [
+      { receivedAt: new Date().toISOString(), payload },
+      ...(Array.isArray(history) ? history : []),
+    ].slice(0, 100);
+
+    return this.updateDataSourceSync(existing.id, {
+      status: "ok",
+      error: null,
+      preview: `Nhận sự kiện mới nhất lúc ${new Date().toLocaleTimeString("vi-VN")}: ${JSON.stringify(payload).slice(0, 140)}`,
+      data: nextList,
+      rowCount: nextList.length,
+    });
+  }
+
+  deleteDataSource(id: string): boolean {
+    const info = this.sqlite
+      .prepare("DELETE FROM data_sources WHERE id = ?")
+      .run(id);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  private mapDataSourceRow(row: Record<string, unknown>): DataSourceRecord {
+    return {
+      id: String(row.id),
+      slug: String(row.slug),
+      name: String(row.name),
+      sourceType: row.source_type as DataSourceRecord["sourceType"],
+      businessLine: row.business_line as BusinessLine,
+      url: String(row.url ?? ""),
+      method: row.method === "POST" ? "POST" : "GET",
+      headersJson: String(row.headers_json ?? "{}"),
+      syncTarget: (row.sync_target === "kpis" ? "kpis" : "none") as DataSourceRecord["syncTarget"],
+      triggerAgentSlug: row.trigger_agent_slug ? String(row.trigger_agent_slug) : null,
+      enabled: Boolean(row.enabled),
+      lastSyncedAt: row.last_synced_at ? String(row.last_synced_at) : null,
+      lastStatus: (row.last_status as DataSourceRecord["lastStatus"]) ?? "never",
+      lastError: row.last_error ? String(row.last_error) : null,
+      cachedPreview: row.cached_preview ? String(row.cached_preview) : null,
+      cachedDataJson: row.cached_data_json ? String(row.cached_data_json) : null,
+      rowCount: Number(row.row_count ?? 0),
+      createdAt: String(row.created_at),
     };
   }
 
@@ -466,7 +749,7 @@ export class HubDatabase {
       senderSlug: input.createdBy ?? "boss",
       senderName:
         input.createdBy && input.createdBy !== "boss"
-          ? `Giao việc từ ${input.createdBy}`
+          ? `Nguồn kích hoạt: ${input.createdBy}`
           : "Ban Giám Đốc NKI",
       content: input.description,
     });
@@ -830,7 +1113,12 @@ export class HubDatabase {
 
   updateKpi(
     businessLine: "fnb" | "printing_3d",
-    patch: Partial<Pick<BusinessKpiRecord, "ordersAchieved" | "ordersTarget" | "adSpendVnd" | "adBudgetVnd" | "paceStatus">>,
+    patch: Partial<
+      Pick<
+        BusinessKpiRecord,
+        "ordersAchieved" | "ordersTarget" | "adSpendVnd" | "adBudgetVnd" | "paceStatus"
+      >
+    >,
   ): BusinessKpiRecord | null {
     const existing = this.listKpis().find((k) => k.businessLine === businessLine);
     if (!existing) return null;

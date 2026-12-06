@@ -14,6 +14,7 @@ export const OPERATIONS_AGENTS: AgentDefinition[] = [
       "Điều phối vận hành hàng ngày giữa quầy F&B Trà sữa Thái/Ăn vặt và Xưởng gia công In 3D/Kho linh kiện, giám sát SLA & tồn kho.",
     tools: [
       "read_business_kpis",
+      "query_data_source",
       "lookup_3d_spare_parts",
       "delegate_subtask",
       "request_boss_approval",
@@ -51,6 +52,8 @@ Hãy dùng công cụ delegate_subtask để phân việc đúng chuyên môn, k
     tools: [
       "calculate_3d_print_quote",
       "lookup_3d_spare_parts",
+      "query_data_source",
+      "fetch_live_url",
       "read_nki_knowledge",
       "request_boss_approval",
     ],
@@ -74,6 +77,7 @@ Quy tắc thực thi:
       "Tư vấn menu & combo văn phòng/tụ tập, tính phí giao hàng, kiểm soát quy tắc đóng túi đá riêng và xử lý phản hồi khách hàng.",
     tools: [
       "calculate_fnb_order_combo",
+      "query_data_source",
       "read_nki_knowledge",
       "request_boss_approval",
     ],

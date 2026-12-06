@@ -11,10 +11,12 @@ import {
 } from "@nki/knowledge";
 import {
   ApprovalStatusSchema,
+  CreateDataSourceInputSchema,
   CreateRoutineInputSchema,
   CreateTaskInputSchema,
   ResolveApprovalInputSchema,
   SendTaskMessageInputSchema,
+  UpsertAgentUiInputSchema,
 } from "@nki/protocol";
 import { HubDatabase } from "./db/database.js";
 import { NkiHubCore } from "./hub-core.js";
@@ -22,6 +24,7 @@ import { NkiHubCore } from "./hub-core.js";
 export interface CreateHubServerOptions {
   dbPath?: string;
   hubSecret?: string;
+  hubPublicUrl?: string;
 }
 
 export function createHubServer(options: CreateHubServerOptions = {}): {
@@ -35,9 +38,13 @@ export function createHubServer(options: CreateHubServerOptions = {}): {
     options.hubSecret ??
     process.env.NKI_HUB_SECRET ??
     "nki-corp-internal-secret-change-me";
+  const hubPublicUrl =
+    options.hubPublicUrl ??
+    process.env.NKI_HUB_URL ??
+    `http://${process.env.NKI_HUB_HOST ?? "127.0.0.1"}:${process.env.NKI_HUB_PORT ?? "3200"}`;
 
   const db = new HubDatabase(dbPath);
-  const core = new NkiHubCore(db, hubSecret);
+  const core = new NkiHubCore(db, hubSecret, hubPublicUrl);
 
   const app = express();
   app.use(cors());
@@ -61,9 +68,114 @@ export function createHubServer(options: CreateHubServerOptions = {}): {
     });
   });
 
+  // --------------------------------------------------------------------------
+  // Agents CRUD (Web UI No-Code Agent Builder)
+  // --------------------------------------------------------------------------
+
   app.get("/api/agents", (_req, res) => {
     res.json(db.listAgents());
   });
+
+  app.post("/api/agents", (req, res) => {
+    const parsed = UpsertAgentUiInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const saved = core.upsertUiAgentAndBroadcast(parsed.data);
+    res.status(201).json(saved);
+  });
+
+  app.put("/api/agents/:slug", (req, res) => {
+    const parsed = UpsertAgentUiInputSchema.safeParse({
+      ...req.body,
+      slug: req.params.slug,
+    });
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    const saved = core.upsertUiAgentAndBroadcast(parsed.data);
+    res.json(saved);
+  });
+
+  app.delete("/api/agents/:slug", (req, res) => {
+    const ok = core.deleteAgentAndBroadcast(req.params.slug);
+    if (!ok) {
+      res.status(404).json({ error: "Không tìm thấy Agent cần xóa" });
+      return;
+    }
+    res.json({ deleted: true, slug: req.params.slug });
+  });
+
+  // --------------------------------------------------------------------------
+  // Real Data Sources & Incoming Webhooks
+  // --------------------------------------------------------------------------
+
+  app.get("/api/data-sources", (_req, res) => {
+    res.json(db.listDataSources());
+  });
+
+  app.post("/api/data-sources", async (req, res) => {
+    const parsed = CreateDataSourceInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.flatten() });
+      return;
+    }
+    if (db.getDataSourceBySlug(parsed.data.slug)) {
+      res.status(409).json({ error: `Mã nguồn '${parsed.data.slug}' đã tồn tại` });
+      return;
+    }
+    try {
+      const created = await core.createDataSourceAndSync(parsed.data);
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Lỗi tạo nguồn dữ liệu",
+      });
+    }
+  });
+
+  app.post("/api/data-sources/:id/sync", async (req, res) => {
+    const synced = await core.syncDataSourceById(req.params.id);
+    if (!synced) {
+      res.status(404).json({ error: "Không tìm thấy nguồn dữ liệu" });
+      return;
+    }
+    res.json(synced);
+  });
+
+  app.delete("/api/data-sources/:id", (req, res) => {
+    const ok = core.deleteDataSourceAndBroadcast(req.params.id);
+    if (!ok) {
+      res.status(404).json({ error: "Không tìm thấy nguồn dữ liệu" });
+      return;
+    }
+    res.json({ deleted: true });
+  });
+
+  app.post("/api/webhooks/:slug", (req, res) => {
+    const payload =
+      req.body && typeof req.body === "object"
+        ? (req.body as Record<string, unknown>)
+        : { value: req.body };
+    const result = core.receiveIncomingWebhook(req.params.slug, payload);
+    if (!result) {
+      res.status(404).json({
+        error: `Chưa khai báo nguồn Incoming Webhook có slug '${req.params.slug}'`,
+      });
+      return;
+    }
+    res.status(202).json({
+      received: true,
+      sourceSlug: result.source.slug,
+      triggeredTaskId: result.triggeredTask?.id ?? null,
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // Tasks, Approvals, Routines & KPIs
+  // --------------------------------------------------------------------------
 
   app.get("/api/tasks", (req, res) => {
     const limit = Number(req.query.limit ?? 50);
@@ -187,7 +299,10 @@ export function createHubServer(options: CreateHubServerOptions = {}): {
   wssUi.on("connection", (ws) => core.attachUiSocket(ws));
 
   server.on("upgrade", (request, socket, head) => {
-    const url = new URL(request.url ?? "/", `http://${request.headers.host ?? "localhost"}`);
+    const url = new URL(
+      request.url ?? "/",
+      `http://${request.headers.host ?? "localhost"}`,
+    );
     if (url.pathname === "/ws/agents") {
       wssAgents.handleUpgrade(request, socket, head, (ws) => {
         wssAgents.emit("connection", ws, request);

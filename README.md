@@ -59,13 +59,17 @@ pnpm dev
 
 ---
 
-## 4. Tạo Thêm Agent Mới Chỉ Với 1 Lệnh
+## 4. Tạo Thêm Agent Mới & Kết Nối Dữ Liệu Thật (Không Cần Code)
 
-```bash
-pnpm agent:new shopee-sync "Trợ Lý Shopee 3D" "Đồng bộ Đơn & Đánh giá Shopee" operations printing_3d
-```
-
-File agent mới được tạo tại `apps/agents/src/custom-agents/` và **tự động đăng ký trực tuyến** lên sơ đồ tổ chức của NKI Corp Hub!
+1. **Tạo / Chỉnh sửa Agent trực tiếp trên Web Dashboard:**
+   - Mở mục **🏛️ Sơ Đồ & Tạo Agent** -> Bấm **🤖 Tạo Agent Mới** để cấu hình Tên, Phòng ban, System Prompt, chọn Model Gemini 4 và cấp quyền công cụ. Agent mới tự động nạp nóng và hiện **Trực tuyến** ngay lập tức.
+   - Hoặc tạo bằng CLI: `pnpm agent:new shopee-sync "Trợ Lý Shopee 3D" "Đồng bộ Đơn Shopee" operations printing_3d`.
+2. **Liên kết Nguồn Dữ Liệu Thật (Thay thế hoàn toàn dữ liệu mẫu):**
+   - Mở mục **🔌 Nguồn Dữ Liệu Thật** trên Dashboard để kết nối:
+     - **📊 Google Sheets:** Dán link trang tính (mở quyền xem) để các Agent đọc trực tiếp hoặc đồng bộ tự động vào bảng KPI Morning Page.
+     - **🌐 Trang Web / URL:** Dán link trang web/bảng giá đối thủ cần quét định kỳ (hoặc dán thẳng link `https://...` vào tin nhắn giao việc để Agent gọi `fetch_live_url`).
+     - **🔌 REST JSON API:** Kết nối API phần mềm bán hàng / quảng cáo kèm Headers Token.
+     - **⚡ Incoming Webhook:** Tự sinh endpoint `POST /api/webhooks/<slug>` nhận đơn đẩy về thời gian thực và tự đánh thức Agent phụ trách.
 
 ---
 

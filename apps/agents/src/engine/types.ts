@@ -4,6 +4,7 @@ import type {
   ApprovalRecord,
   BusinessKpiRecord,
   BusinessLine,
+  DataSourceRecord,
   TaskMessageRecord,
   TaskPriority,
   TaskRecord,
@@ -11,12 +12,14 @@ import type {
 
 export interface AgentDefinition extends AgentManifest {
   systemPrompt: string;
+  sourceOrigin?: "code" | "ui";
 }
 
 export interface ToolExecutionContext {
   task: TaskRecord;
   agent: AgentDefinition;
   kpis: BusinessKpiRecord[];
+  dataSources: DataSourceRecord[];
   resolvedApprovals: ApprovalRecord[];
   requestApproval: (params: {
     gateCode: ApprovalGateCode;
@@ -55,6 +58,7 @@ export interface RunAgentTurnInput {
   messages: TaskMessageRecord[];
   resolvedApprovals: ApprovalRecord[];
   kpis: BusinessKpiRecord[];
+  dataSources: DataSourceRecord[];
   onDelta: (chunk: string) => void;
   onToolEvent: (phase: "call" | "result", toolName: string, payload: unknown) => void;
   onRequestApproval: ToolExecutionContext["requestApproval"];

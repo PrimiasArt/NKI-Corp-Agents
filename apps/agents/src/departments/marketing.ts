@@ -15,6 +15,8 @@ export const MARKETING_AGENTS: AgentDefinition[] = [
     tools: [
       "read_nki_knowledge",
       "read_business_kpis",
+      "query_data_source",
+      "fetch_live_url",
       "delegate_subtask",
       "request_boss_approval",
     ],
@@ -40,7 +42,12 @@ Nguyên tắc làm việc:
     model: "gemini-4-hydrogen",
     description:
       "Quét động thái giá, khuyến mãi, điểm yếu đối thủ F&B / Xưởng in 3D và thu thập câu chữ thật của người mua (Buyer Voice).",
-    tools: ["read_nki_knowledge", "request_boss_approval"],
+    tools: [
+      "fetch_live_url",
+      "query_data_source",
+      "read_nki_knowledge",
+      "request_boss_approval",
+    ],
     defaultRoutines: [
       {
         slug: "morning-competitor-radar-6am",
@@ -97,6 +104,7 @@ Quy tắc bắt buộc:
       "Tổng hợp NKI Morning Page 1 trang mỗi 8:00 sáng: tiến độ đơn F&B & 3D, CPA thực tế, đề xuất cắt lỗ / tăng ngân sách +20%.",
     tools: [
       "read_business_kpis",
+      "query_data_source",
       "read_nki_knowledge",
       "request_boss_approval",
     ],

@@ -9,6 +9,204 @@ import {
 import type { ApprovalGateCode, BusinessLine, TaskPriority } from "@nki/protocol";
 import type { NkiToolDefinition } from "../engine/types.js";
 
+function normalizeSheetUrl(rawUrl: string): string {
+  const m = rawUrl
+    .trim()
+    .match(/docs\.google\.com\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (!m) return rawUrl.trim();
+  if (rawUrl.includes("/export?") || rawUrl.includes("output=csv")) {
+    return rawUrl.trim();
+  }
+  const gid = rawUrl.match(/[?#&]gid=(\d+)/);
+  return `https://docs.google.com/spreadsheets/d/${m[1]}/export?format=csv${gid ? `&gid=${gid[1]}` : ""}`;
+}
+
+export const fetchLiveUrlTool: NkiToolDefinition = {
+  name: "fetch_live_url",
+  description:
+    "Truy cập trực tiếp một đường link URL trang web, bài viết, trang giá đối thủ, link Google Sheet chia sẻ hoặc REST JSON endpoint để đọc nội dung mới nhất theo thời gian thực.",
+  parameters: {
+    type: "object",
+    properties: {
+      url: {
+        type: "string",
+        description: "Đường dẫn http:// hoặc https:// cần lấy dữ liệu trực tiếp",
+      },
+    },
+    required: ["url"],
+  },
+  async execute(args) {
+    const rawUrl = String(args.url ?? "").trim();
+    if (!/^https?:\/\//i.test(rawUrl)) {
+      return { error: "URL phải bắt đầu bằng http:// hoặc https://" };
+    }
+
+    const finalUrl = normalizeSheetUrl(rawUrl);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 14000);
+
+    try {
+      const res = await fetch(finalUrl, {
+        headers: {
+          "User-Agent": "NKI-Agent-LiveFetcher/2.0",
+          Accept:
+            "application/json, text/csv, text/html, application/xhtml+xml, text/plain, */*",
+        },
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        return {
+          url: finalUrl,
+          status: res.status,
+          error: `Không thể truy cập trang (${res.status} ${res.statusText})`,
+        };
+      }
+
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      const rawText = await res.text();
+
+      if (contentType.includes("application/json")) {
+        try {
+          const parsed = JSON.parse(rawText) as unknown;
+          return {
+            url: finalUrl,
+            contentType: "json",
+            data: Array.isArray(parsed) ? parsed.slice(0, 50) : parsed,
+          };
+        } catch {
+          // fall through
+        }
+      }
+
+      if (
+        contentType.includes("text/csv") ||
+        finalUrl.includes("format=csv") ||
+        finalUrl.includes("output=csv")
+      ) {
+        const lines = rawText
+          .split(/\r?\n/)
+          .filter((l) => l.trim().length > 0)
+          .slice(0, 60);
+        return {
+          url: finalUrl,
+          contentType: "csv",
+          rowCountPreview: lines.length,
+          csvPreview: lines.join("\n"),
+        };
+      }
+
+      const titleMatch = rawText.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+      const cleanText = rawText
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+
+      return {
+        url: finalUrl,
+        contentType: "webpage",
+        title: titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : finalUrl,
+        textExcerpt: cleanText.slice(0, 5000),
+      };
+    } catch (err) {
+      return {
+        url: finalUrl,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+};
+
+export const queryDataSourceTool: NkiToolDefinition = {
+  name: "query_data_source",
+  description:
+    "Đọc dữ liệu thực tế đã kết nối trên NKI Corp Hub (Google Sheets, Trang Web đối thủ, API Bán hàng/Quảng cáo, hoặc Webhook đơn hàng). Để trống sourceSlug để xem danh sách toàn bộ các nguồn đang có.",
+  parameters: {
+    type: "object",
+    properties: {
+      sourceSlug: {
+        type: "string",
+        description:
+          "Mã định danh (slug) của nguồn dữ liệu đã kết nối trên Hub (tùy chọn)",
+      },
+      keyword: {
+        type: "string",
+        description: "Từ khóa lọc nhanh các dòng dữ liệu có liên quan (tùy chọn)",
+      },
+    },
+  },
+  execute(args, ctx) {
+    const slug = String(args.sourceSlug ?? "")
+      .trim()
+      .toLowerCase();
+    const keyword = String(args.keyword ?? "")
+      .trim()
+      .toLowerCase();
+
+    if (ctx.dataSources.length === 0) {
+      return {
+        sourcesCount: 0,
+        message:
+          "Hiện chưa có nguồn dữ liệu ngoài nào được cấu hình trong mục 'Nguồn Dữ Liệu Thật' trên NKI Hub.",
+      };
+    }
+
+    if (!slug) {
+      return {
+        sourcesCount: ctx.dataSources.length,
+        availableSources: ctx.dataSources.map((s) => ({
+          slug: s.slug,
+          name: s.name,
+          sourceType: s.sourceType,
+          businessLine: s.businessLine,
+          lastSyncedAt: s.lastSyncedAt,
+          lastStatus: s.lastStatus,
+          rowCount: s.rowCount,
+          preview: s.cachedPreview,
+        })),
+      };
+    }
+
+    const found = ctx.dataSources.find((s) => s.slug.toLowerCase() === slug);
+    if (!found) {
+      return {
+        error: `Không tìm thấy nguồn dữ liệu '${slug}'`,
+        availableSlugs: ctx.dataSources.map((s) => s.slug),
+      };
+    }
+
+    let parsedData: unknown = null;
+    if (found.cachedDataJson) {
+      try {
+        parsedData = JSON.parse(found.cachedDataJson);
+      } catch {
+        parsedData = found.cachedDataJson;
+      }
+    }
+
+    if (keyword && Array.isArray(parsedData)) {
+      parsedData = parsedData.filter((item) =>
+        JSON.stringify(item).toLowerCase().includes(keyword),
+      );
+    }
+
+    return {
+      slug: found.slug,
+      name: found.name,
+      sourceType: found.sourceType,
+      lastSyncedAt: found.lastSyncedAt,
+      lastStatus: found.lastStatus,
+      preview: found.cachedPreview,
+      data: Array.isArray(parsedData) ? parsedData.slice(0, 60) : parsedData,
+    };
+  },
+};
+
 export const calculate3dPrintQuoteTool: NkiToolDefinition = {
   name: "calculate_3d_print_quote",
   description:
@@ -138,7 +336,8 @@ export const calculateFnbOrderComboTool: NkiToolDefinition = {
     properties: {
       items: {
         type: "array",
-        description: "Danh sách mã món và số lượng (TST-DO, TST-XANH, AV-BTT, AV-CGST, AV-CVCMT, CB-VP4, CB-PARTY6)",
+        description:
+          "Danh sách mã món và số lượng (TST-DO, TST-XANH, AV-BTT, AV-CGST, AV-CVCMT, CB-VP4, CB-PARTY6)",
         items: {
           type: "object",
           properties: {
@@ -186,7 +385,7 @@ export const calculateFnbOrderComboTool: NkiToolDefinition = {
         ? 0
         : distanceKm <= 2
           ? 12000
-          : Math.round(distanceKm * 5500 / 1000) * 1000;
+          : Math.round((distanceKm * 5500) / 1000) * 1000;
 
     const needsSeparateIceBag =
       distanceKm >= 2 && lineItems.some((i) => i.requiresSeparateIce);
@@ -329,8 +528,7 @@ export const delegateSubtaskTool: NkiToolDefinition = {
     properties: {
       toAgentSlug: {
         type: "string",
-        description:
-          "Slug của Agent nhận việc: competitor-radar, ad-studio, morning-report, quote-3d-engineer, hoặc fnb-order-care",
+        description: "Slug của Agent nhận việc trên NKI Corp Hub",
       },
       title: {
         type: "string",
@@ -379,6 +577,8 @@ export const delegateSubtaskTool: NkiToolDefinition = {
 };
 
 export const ALL_NKI_TOOLS: Record<string, NkiToolDefinition> = {
+  [fetchLiveUrlTool.name]: fetchLiveUrlTool,
+  [queryDataSourceTool.name]: queryDataSourceTool,
   [calculate3dPrintQuoteTool.name]: calculate3dPrintQuoteTool,
   [lookup3dSparePartsTool.name]: lookup3dSparePartsTool,
   [calculateFnbOrderComboTool.name]: calculateFnbOrderComboTool,

@@ -1,16 +1,21 @@
 import cron from "node-cron";
 import type { WebSocket } from "ws";
 import type {
+  AgentRecord,
   AgentToHubWsMessage,
+  CreateDataSourceInput,
   CreateRoutineInput,
   CreateTaskInput,
+  DataSourceRecord,
   HubOverviewSnapshot,
   HubToAgentWsMessage,
   HubUiWsEvent,
   ResolveApprovalInput,
   RoutineRecord,
   TaskRecord,
+  UpsertAgentUiInput,
 } from "@nki/protocol";
+import { syncExternalDataSource } from "./connectors/data-fetcher.js";
 import { HubDatabase } from "./db/database.js";
 
 interface ConnectedWorker {
@@ -23,14 +28,20 @@ export class NkiHubCore {
   private readonly workers = new Map<WebSocket, ConnectedWorker>();
   private readonly uiClients = new Set<WebSocket>();
   private readonly scheduledJobs = new Map<string, cron.ScheduledTask>();
+  private dataSyncJob: cron.ScheduledTask | null = null;
   private shuttingDown = false;
 
   constructor(
     public readonly db: HubDatabase,
     private readonly hubSecret: string,
+    public readonly hubPublicUrl: string = "http://127.0.0.1:3200",
   ) {
     this.db.markAgentsOffline();
     this.syncCronSchedules();
+    // Tự động đồng bộ làm mới các nguồn dữ liệu (Google Sheets / URL / API) mỗi 15 phút
+    this.dataSyncJob = cron.schedule("*/15 * * * *", () => {
+      void this.syncAllEnabledDataSources();
+    });
   }
 
   // --------------------------------------------------------------------------
@@ -41,13 +52,16 @@ export class NkiHubCore {
     const agents = this.db.listAgents();
     const tasks = this.db.listTasks(25);
     const pendingApprovals = this.db.listApprovals("pending");
+    const dataSources = this.db.listDataSources();
 
     return {
       serverTime: new Date().toISOString(),
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      hubPublicUrl: this.hubPublicUrl,
       agents,
       kpis: this.db.listKpis(),
       proposals: this.db.listProfitProposals(),
+      dataSourcesCount: dataSources.length,
       pendingApprovalsCount: pendingApprovals.length,
       activeTasksCount: tasks.filter(
         (t) => t.status === "queued" || t.status === "running",
@@ -74,6 +88,202 @@ export class NkiHubCore {
         client.send(raw);
       }
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // Web-UI Dynamic Agent Management
+  // --------------------------------------------------------------------------
+
+  private hasActiveWorker(): boolean {
+    for (const w of this.workers.values()) {
+      if (w.ws.readyState === w.ws.OPEN) return true;
+    }
+    return false;
+  }
+
+  upsertUiAgentAndBroadcast(input: UpsertAgentUiInput): AgentRecord {
+    const workerOnline = this.hasActiveWorker();
+    const agent = this.db.upsertUiAgent(input, workerOnline);
+
+    for (const worker of this.workers.values()) {
+      if (worker.ws.readyState === worker.ws.OPEN) {
+        worker.agentSlugs.add(agent.slug);
+        this.sendToWorker(worker.ws, {
+          type: "hub:sync_agent",
+          action: "upsert",
+          agentSlug: agent.slug,
+          agent,
+        });
+      }
+    }
+
+    this.broadcastUi({
+      type: "agents:updated",
+      agents: this.db.listAgents(),
+    });
+    this.dispatchNextForAgent(agent.slug);
+    return agent;
+  }
+
+  deleteAgentAndBroadcast(slug: string): boolean {
+    const ok = this.db.deleteAgent(slug);
+    if (!ok) return false;
+
+    for (const worker of this.workers.values()) {
+      worker.agentSlugs.delete(slug);
+      if (worker.ws.readyState === worker.ws.OPEN) {
+        this.sendToWorker(worker.ws, {
+          type: "hub:sync_agent",
+          action: "delete",
+          agentSlug: slug,
+        });
+      }
+    }
+
+    this.syncCronSchedules();
+    this.broadcastUi({
+      type: "agents:updated",
+      agents: this.db.listAgents(),
+    });
+    return true;
+  }
+
+  // --------------------------------------------------------------------------
+  // External Real Data Sources & Incoming Webhooks
+  // --------------------------------------------------------------------------
+
+  async createDataSourceAndSync(
+    input: CreateDataSourceInput,
+  ): Promise<DataSourceRecord> {
+    const created = this.db.createDataSource(input);
+    this.broadcastUi({
+      type: "datasources:updated",
+      dataSources: this.db.listDataSources(),
+    });
+
+    if (created.sourceType !== "incoming_webhook" && created.url.trim()) {
+      return (await this.syncDataSourceById(created.id)) ?? created;
+    }
+    return created;
+  }
+
+  async syncDataSourceById(id: string): Promise<DataSourceRecord | null> {
+    const source = this.db.getDataSource(id);
+    if (!source) return null;
+
+    try {
+      const res = await syncExternalDataSource(source);
+      if (res.kpiPatches && res.kpiPatches.length > 0) {
+        for (const patch of res.kpiPatches) {
+          const { businessLine, ...fields } = patch;
+          this.db.updateKpi(businessLine, fields);
+        }
+        this.broadcastUi({ type: "snapshot:updated" });
+      }
+
+      const updated = this.db.updateDataSourceSync(source.id, {
+        status: "ok",
+        error: null,
+        preview: res.preview,
+        data: res.data,
+        rowCount: res.rowCount,
+      });
+      this.broadcastUi({
+        type: "datasources:updated",
+        dataSources: this.db.listDataSources(),
+      });
+      return updated;
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const updated = this.db.updateDataSourceSync(source.id, {
+        status: "error",
+        error: errMsg,
+      });
+      this.broadcastUi({
+        type: "datasources:updated",
+        dataSources: this.db.listDataSources(),
+      });
+      return updated;
+    }
+  }
+
+  async syncAllEnabledDataSources(): Promise<void> {
+    const sources = this.db
+      .listDataSources()
+      .filter((s) => s.enabled && s.sourceType !== "incoming_webhook");
+    for (const s of sources) {
+      await this.syncDataSourceById(s.id);
+    }
+  }
+
+  receiveIncomingWebhook(
+    slug: string,
+    payload: Record<string, unknown>,
+  ): {
+    source: DataSourceRecord;
+    triggeredTask: TaskRecord | null;
+  } | null {
+    const updatedSource = this.db.appendWebhookPayload(slug, payload);
+    if (!updatedSource) return null;
+
+    // Tự động cộng đơn hàng / chi tiêu Ads thật nếu payload có gửi kèm
+    const rawLine = String(payload.businessLine ?? updatedSource.businessLine);
+    if (rawLine === "fnb" || rawLine === "printing_3d") {
+      const currentKpi = this.db
+        .listKpis()
+        .find((k) => k.businessLine === rawLine);
+      if (currentKpi) {
+        const addOrders = Number(payload.addOrders ?? 0);
+        const ordersAchieved =
+          payload.ordersAchieved !== undefined
+            ? Number(payload.ordersAchieved)
+            : addOrders > 0
+              ? currentKpi.ordersAchieved + addOrders
+              : undefined;
+        const adSpendVnd =
+          payload.adSpendVnd !== undefined
+            ? Number(payload.adSpendVnd)
+            : undefined;
+
+        if (ordersAchieved !== undefined || adSpendVnd !== undefined) {
+          this.db.updateKpi(rawLine, {
+            ...(ordersAchieved !== undefined ? { ordersAchieved } : {}),
+            ...(adSpendVnd !== undefined ? { adSpendVnd } : {}),
+          });
+          this.broadcastUi({ type: "snapshot:updated" });
+        }
+      }
+    }
+
+    let triggeredTask: TaskRecord | null = null;
+    if (updatedSource.triggerAgentSlug) {
+      triggeredTask = this.createAndDispatchTask({
+        title: `[Webhook: ${updatedSource.name}] Sự kiện dữ liệu mới`,
+        description: `Nhận dữ liệu mới từ Webhook '${updatedSource.slug}':\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\`\nHãy xử lý theo đúng quy trình nghiệp vụ.`,
+        businessLine: updatedSource.businessLine,
+        assignedAgentSlug: updatedSource.triggerAgentSlug,
+        priority: "high",
+        createdBy: `webhook:${updatedSource.slug}`,
+      });
+    }
+
+    this.broadcastUi({
+      type: "datasources:updated",
+      dataSources: this.db.listDataSources(),
+    });
+
+    return { source: updatedSource, triggeredTask };
+  }
+
+  deleteDataSourceAndBroadcast(id: string): boolean {
+    const ok = this.db.deleteDataSource(id);
+    if (ok) {
+      this.broadcastUi({
+        type: "datasources:updated",
+        dataSources: this.db.listDataSources(),
+      });
+    }
+    return ok;
   }
 
   // --------------------------------------------------------------------------
@@ -121,7 +331,10 @@ export class NkiHubCore {
 
   private findWorkerForAgent(agentSlug: string): ConnectedWorker | null {
     for (const worker of this.workers.values()) {
-      if (worker.agentSlugs.has(agentSlug) && worker.ws.readyState === worker.ws.OPEN) {
+      if (
+        worker.agentSlugs.has(agentSlug) &&
+        worker.ws.readyState === worker.ws.OPEN
+      ) {
         return worker;
       }
     }
@@ -140,6 +353,17 @@ export class NkiHubCore {
           this.db.upsertAgentManifest(manifest, true);
           slugs.add(manifest.slug);
         }
+
+        // Gắn luôn toàn bộ Agents được tạo từ Web UI vào Worker này để chạy động
+        const uiManagedAgents = this.db
+          .listAgents()
+          .filter((a) => a.sourceOrigin === "ui" || a.isCustomized);
+        const uiSlugs = uiManagedAgents.map((a) => a.slug);
+        for (const s of uiSlugs) slugs.add(s);
+        if (uiSlugs.length > 0) {
+          this.db.markAllAgentsOnline(uiSlugs);
+        }
+
         this.workers.set(ws, {
           ws,
           workerName: msg.workerName,
@@ -150,6 +374,9 @@ export class NkiHubCore {
         this.sendToWorker(ws, {
           type: "hub:registered",
           acceptedAgents: [...slugs],
+          uiManagedAgents: this.db
+            .listAgents()
+            .filter((a) => a.sourceOrigin === "ui" || a.isCustomized),
           serverTime: new Date().toISOString(),
         });
         this.broadcastUi({
@@ -275,7 +502,6 @@ export class NkiHubCore {
           content: msg.output,
         });
         const currentTask = this.db.getTask(msg.taskId);
-        // Nếu trong lúc chạy đã xin phê duyệt thì giữ trạng thái awaiting_approval
         const nextStatus =
           currentTask?.status === "awaiting_approval"
             ? "awaiting_approval"
@@ -390,7 +616,7 @@ export class NkiHubCore {
           taskId: task.id,
           role: "system",
           senderSlug: "boss",
-          senderName: " Quyết định Phê duyệt",
+          senderName: "Quyết định Phê duyệt",
           content: `${verdictLabel} mục "${approval.title}".${notePart}\nHãy tiếp tục hoàn tất công việc theo quyết định này.`,
         });
         const updatedTask = this.db.updateTaskStatus(task.id, "queued");
@@ -420,10 +646,12 @@ export class NkiHubCore {
 
     this.sendToWorker(worker.ws, {
       type: "hub:dispatch_task",
+      agentConfig: agent,
       task: runningTask,
       messages: this.db.listTaskMessages(runningTask.id),
       resolvedApprovals: this.db.listResolvedApprovalsForTask(runningTask.id),
       kpis: this.db.listKpis(),
+      dataSources: this.db.listDataSources(),
     });
 
     this.broadcastUi({ type: "task:updated", task: runningTask });
@@ -489,6 +717,8 @@ export class NkiHubCore {
 
   shutdown(): void {
     this.shuttingDown = true;
+    this.dataSyncJob?.stop();
+    this.dataSyncJob = null;
     for (const job of this.scheduledJobs.values()) {
       job.stop();
     }

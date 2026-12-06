@@ -24,6 +24,45 @@ export const BUSINESS_LINE_LABELS: Record<BusinessLine, string> = {
   shared: "Toàn NKI Corp (Liên Mảng)",
 };
 
+export const AVAILABLE_AGENT_TOOLS = [
+  {
+    name: "fetch_live_url",
+    label: "Đọc trực tiếp trang Web / URL ngoài",
+  },
+  {
+    name: "query_data_source",
+    label: "Đọc dữ liệu từ Google Sheets / API / Webhook đã nối",
+  },
+  {
+    name: "calculate_3d_print_quote",
+    label: "Tính báo giá gia công In 3D (FDM/Resin)",
+  },
+  {
+    name: "lookup_3d_spare_parts",
+    label: "Tra cứu tồn kho linh kiện & nhựa in 3D",
+  },
+  {
+    name: "calculate_fnb_order_combo",
+    label: "Tính đơn & combo Trà sữa Thái / Ăn vặt tách đá",
+  },
+  {
+    name: "read_nki_knowledge",
+    label: "Đọc sổ tay thương hiệu & từ điển khách hàng NKI",
+  },
+  {
+    name: "read_business_kpis",
+    label: "Đọc số liệu KPI đơn hàng, chi phí Ads & CPA",
+  },
+  {
+    name: "request_boss_approval",
+    label: "Trình Sếp duyệt (8 điểm dừng bắt buộc)",
+  },
+  {
+    name: "delegate_subtask",
+    label: "Giao việc con cho Agent khác trên Hub",
+  },
+] as const;
+
 export const ApprovalGateCodeSchema = z.enum([
   "ad_ready_to_launch",
   "competitor_slip",
@@ -57,21 +96,114 @@ export const AgentManifestSchema = z.object({
   avatarEmoji: z.string().default("🤖"),
   model: z.string().default("gemini-4-hydrogen"),
   description: z.string().min(1),
+  systemPrompt: z.string().default(""),
   tools: z.array(z.string()).default([]),
   defaultRoutines: z.array(AgentRoutineSeedSchema).default([]),
 });
 export type AgentManifest = z.infer<typeof AgentManifestSchema>;
 
+export const UpsertAgentUiInputSchema = z.object({
+  slug: z
+    .string()
+    .min(2, "Mã định danh (slug) tối thiểu 2 ký tự")
+    .regex(/^[a-z0-9-]+$/, "Slug chỉ gồm chữ thường a-z, số 0-9 và dấu gạch ngang (-)"),
+  name: z.string().min(1, "Tên Agent không được để trống"),
+  title: z.string().min(1, "Chức danh không được để trống"),
+  department: DepartmentIdSchema.default("custom"),
+  businessLine: BusinessLineSchema.default("shared"),
+  reportsTo: z.string().min(1).default("ceo"),
+  avatarEmoji: z.string().min(1).default("🤖"),
+  model: z.string().min(1).default("gemini-4-hydrogen"),
+  description: z.string().min(1, "Mô tả ngắn không được để trống"),
+  systemPrompt: z.string().min(1, "Hướng dẫn nghiệp vụ (System Prompt) không được để trống"),
+  tools: z.array(z.string()).default([
+    "fetch_live_url",
+    "query_data_source",
+    "read_nki_knowledge",
+    "request_boss_approval",
+  ]),
+});
+export type UpsertAgentUiInput = z.infer<typeof UpsertAgentUiInputSchema>;
+
 export const AgentStatusSchema = z.enum(["online", "busy", "offline"]);
 export type AgentStatus = z.infer<typeof AgentStatusSchema>;
 
 export interface AgentRecord extends AgentManifest {
+  sourceOrigin: "code" | "ui";
+  isCustomized: boolean;
   status: AgentStatus;
   activeTaskId: string | null;
   totalRuns: number;
   totalTokens: number;
   lastSeenAt: string | null;
 }
+
+// ============================================================================
+// Nguồn Dữ Liệu Thật (Data Sources / Connectors: Google Sheets, URL, REST API, Webhook)
+// ============================================================================
+
+export const DataSourceTypeSchema = z.enum([
+  "google_sheets_csv",
+  "webpage_url",
+  "rest_json_api",
+  "incoming_webhook",
+]);
+export type DataSourceType = z.infer<typeof DataSourceTypeSchema>;
+
+export const DATA_SOURCE_TYPE_LABELS: Record<DataSourceType, string> = {
+  google_sheets_csv: "📊 Google Sheets (CSV / Link chia sẻ)",
+  webpage_url: "🌐 Trang Web / URL Đối thủ trực tiếp",
+  rest_json_api: "🔌 REST API JSON (Bán hàng / Ads / Sàn)",
+  incoming_webhook: "⚡ Incoming Webhook (Nhận đẩy đơn tức thì)",
+};
+
+export const DataSourceSyncTargetSchema = z.enum([
+  "none",
+  "kpis",
+]);
+export type DataSourceSyncTarget = z.infer<typeof DataSourceSyncTargetSchema>;
+
+export interface DataSourceRecord {
+  id: string;
+  slug: string;
+  name: string;
+  sourceType: DataSourceType;
+  businessLine: BusinessLine;
+  url: string;
+  method: "GET" | "POST";
+  headersJson: string;
+  syncTarget: DataSourceSyncTarget;
+  triggerAgentSlug: string | null;
+  enabled: boolean;
+  lastSyncedAt: string | null;
+  lastStatus: "never" | "ok" | "error";
+  lastError: string | null;
+  cachedPreview: string | null;
+  cachedDataJson: string | null;
+  rowCount: number;
+  createdAt: string;
+}
+
+export const CreateDataSourceInputSchema = z.object({
+  slug: z
+    .string()
+    .min(2)
+    .regex(/^[a-z0-9-]+$/, "Slug chỉ gồm chữ thường a-z, số 0-9 và dấu gạch ngang (-)"),
+  name: z.string().min(1, "Tên nguồn dữ liệu không được để trống"),
+  sourceType: DataSourceTypeSchema,
+  businessLine: BusinessLineSchema.default("shared"),
+  url: z.string().default(""),
+  method: z.enum(["GET", "POST"]).default("GET"),
+  headersJson: z.string().default("{}"),
+  syncTarget: DataSourceSyncTargetSchema.default("none"),
+  triggerAgentSlug: z.string().nullable().optional().default(null),
+  enabled: z.boolean().default(true),
+});
+export type CreateDataSourceInput = z.infer<typeof CreateDataSourceInputSchema>;
+
+// ============================================================================
+// Tasks, Approvals, Routines & KPIs
+// ============================================================================
 
 export const TaskStatusSchema = z.enum([
   "queued",
@@ -206,9 +338,11 @@ export interface ProfitProposalItem {
 export interface HubOverviewSnapshot {
   serverTime: string;
   geminiConfigured: boolean;
+  hubPublicUrl: string;
   agents: AgentRecord[];
   kpis: BusinessKpiRecord[];
   proposals: ProfitProposalItem[];
+  dataSourcesCount: number;
   pendingApprovalsCount: number;
   activeTasksCount: number;
   recentTasks: TaskRecord[];
@@ -287,14 +421,23 @@ export type HubToAgentWsMessage =
   | {
       type: "hub:registered";
       acceptedAgents: string[];
+      uiManagedAgents: AgentRecord[];
       serverTime: string;
     }
   | {
+      type: "hub:sync_agent";
+      action: "upsert" | "delete";
+      agentSlug: string;
+      agent?: AgentRecord;
+    }
+  | {
       type: "hub:dispatch_task";
+      agentConfig: AgentRecord;
       task: TaskRecord;
       messages: TaskMessageRecord[];
       resolvedApprovals: ApprovalRecord[];
       kpis: BusinessKpiRecord[];
+      dataSources: DataSourceRecord[];
     }
   | {
       type: "hub:ping";
@@ -308,6 +451,7 @@ export type HubToAgentWsMessage =
 export type HubUiWsEvent =
   | { type: "snapshot:updated" }
   | { type: "agents:updated"; agents: AgentRecord[] }
+  | { type: "datasources:updated"; dataSources: DataSourceRecord[] }
   | { type: "task:updated"; task: TaskRecord }
   | { type: "task:delta"; taskId: string; agentSlug: string; delta: string }
   | { type: "message:created"; message: TaskMessageRecord }

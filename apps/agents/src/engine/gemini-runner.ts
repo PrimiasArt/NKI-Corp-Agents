@@ -18,6 +18,7 @@ export async function runAgentTurn(
     messages,
     resolvedApprovals,
     kpis,
+    dataSources,
     onDelta,
     onToolEvent,
     onRequestApproval,
@@ -28,6 +29,7 @@ export async function runAgentTurn(
     task,
     agent,
     kpis,
+    dataSources,
     resolvedApprovals,
     requestApproval: onRequestApproval,
     delegateSubtask: onDelegateSubtask,
@@ -62,14 +64,26 @@ export async function runAgentTurn(
           .join("\n")
       : "";
 
+  const dataSourcesHint =
+    dataSources.length > 0
+      ? `\n\n[Các Nguồn Dữ Liệu Thật đang kết nối trên Hub]:\n` +
+        dataSources
+          .map(
+            (ds) =>
+              `- slug="${ds.slug}" (${ds.sourceType}): ${ds.name} | Trạng thái: ${ds.lastStatus} (${ds.rowCount} bản ghi)`,
+          )
+          .join("\n")
+      : "";
+
   const fullPrompt = [
     `## Công việc hiện tại trên NKI Corp Hub`,
     `- **Tiêu đề:** ${task.title}`,
     `- **Mảng kinh doanh:** ${task.businessLine}`,
     `- **Mức ưu tiên:** ${task.priority}`,
+    dataSourcesHint,
     approvalSummary,
     `\n## Lịch sử trao đổi trong Task\n${conversationTranscript}`,
-    `\nHãy thực hiện công việc chuyên môn của bạn bằng Tiếng Việt rõ ràng, thực chiến, dùng công cụ (tools) khi cần tra cứu số liệu / tính giá / trình Sếp duyệt / giao việc cấp dưới.`,
+    `\nHãy thực hiện công việc chuyên môn của bạn bằng Tiếng Việt rõ ràng, thực chiến. Luôn ưu tiên dùng query_data_source để lấy số liệu thật đã nối trên Hub hoặc dùng fetch_live_url nếu đề bài có đường link URL.`,
   ].join("\n");
 
   const sdkTools = enabledTools.map((t) => ({
@@ -166,25 +180,35 @@ export async function runAgentTurn(
 }
 
 /**
- * Chế độ Vận hành Nội bộ Thông minh khi chưa khai báo GEMINI_API_KEY trong .env:
- * Vẫn thực thi thật các công cụ định lượng NKI (Báo giá In 3D, Tính đơn F&B, KPI, Cổng Duyệt)
- * để toàn bộ hệ thống Hub + Agents kiểm thử và vận hành trơn tru ngay lập tức.
+ * Chế độ Vận hành Định lượng Nội bộ khi chưa điền GEMINI_API_KEY:
+ * Vẫn thực thi thật fetch_live_url (cào URL thật), query_data_source (đọc Google Sheets / API / Webhook thật),
+ * Báo giá In 3D, Tính đơn F&B, KPI và Cổng Duyệt 8 điểm dừng!
  */
 async function runOfflinePlaybookTurn(
   input: RunAgentTurnInput,
   toolCtx: ToolExecutionContext,
   enabledTools: NkiToolDefinition[],
 ): Promise<RunAgentTurnOutput> {
-  const { agent, task, messages, resolvedApprovals, onDelta, onToolEvent } = input;
+  const {
+    agent,
+    task,
+    messages,
+    resolvedApprovals,
+    dataSources,
+    onDelta,
+    onToolEvent,
+  } = input;
   const lastUserMsg =
-    [...messages].reverse().find((m) => m.role === "user")?.content ??
+    [...messages]
+      .reverse()
+      .find((m) => m.role === "user" || m.role === "system")?.content ??
     task.description;
-  const lower = `${task.title} ${lastUserMsg}`.toLowerCase();
+  const combinedText = `${task.title} ${lastUserMsg}`;
+  const lower = combinedText.toLowerCase();
   const sections: string[] = [];
 
   const hasTool = (name: string) => enabledTools.some((t) => t.name === name);
 
-  // Nếu vừa được Sếp duyệt hoặc từ chối thì phản hồi hoàn tất ngay
   const latestApproval = resolvedApprovals[resolvedApprovals.length - 1];
   if (
     latestApproval &&
@@ -196,6 +220,75 @@ async function runOfflinePlaybookTurn(
         : `### Đã nhận lệnh TẠM DỪNG / CHỈNH SỬA từ Ban Giám đốc\n- **Hạng mục:** ${latestApproval.title}\n- **Lý do / Chỉ đạo:** ${latestApproval.reviewerNote || "Điều chỉnh lại phương án"}\n- **Hành động của \`${agent.name}\`:** Đã hủy thao tác xuất bản tự động và lưu ghi chú điều chỉnh cho vòng tiếp theo.`;
     onDelta(text);
     return { text, tokensUsed: 0 };
+  }
+
+  // 0A. Nếu trong yêu cầu có đường link http/https thật -> gọi thật fetch_live_url!
+  const urlMatches = combinedText.match(/https?:\/\/[^\s"'`)>]+/gi);
+  if (urlMatches && urlMatches.length > 0 && hasTool("fetch_live_url")) {
+    for (const rawUrl of urlMatches.slice(0, 2)) {
+      onToolEvent("call", "fetch_live_url", { url: rawUrl });
+      const fetched = (await ALL_NKI_TOOLS.fetch_live_url.execute(
+        { url: rawUrl },
+        toolCtx,
+      )) as Record<string, unknown>;
+      onToolEvent("result", "fetch_live_url", fetched);
+
+      if (fetched.error) {
+        sections.push(
+          `### Kết Quả Đọc Trang Trực Tiếp (\`${rawUrl}\`)\n- ⚠️ Lỗi truy cập: ${String(fetched.error)}`,
+        );
+      } else if (fetched.contentType === "csv") {
+        sections.push(
+          `### Dữ Liệu Bảng Tính Trực Tuyến (\`${rawUrl}\`)\n\`\`\`csv\n${String(fetched.csvPreview).slice(0, 1200)}\n\`\`\``,
+        );
+      } else if (fetched.contentType === "json") {
+        sections.push(
+          `### Dữ Liệu API JSON Trực Tuyến (\`${rawUrl}\`)\n\`\`\`json\n${JSON.stringify(fetched.data, null, 2).slice(0, 1200)}\n\`\`\``,
+        );
+      } else {
+        sections.push(
+          `### Nội Dung Thu Thập Từ Trang Web Thật: ${String(fetched.title)}`,
+          `- **Nguồn:** ${String(fetched.url)}`,
+          `- **Trích xuất nội dung chính:**\n> ${String(fetched.textExcerpt).slice(0, 900)}...`,
+        );
+      }
+    }
+  }
+
+  // 0B. Nếu trên Hub đã có Nguồn Dữ Liệu Thật -> tự động đọc qua query_data_source!
+  if (
+    dataSources.length > 0 &&
+    hasTool("query_data_source") &&
+    (lower.includes("nguồn") ||
+      lower.includes("sheet") ||
+      lower.includes("dữ liệu") ||
+      lower.includes("đối thủ") ||
+      lower.includes("báo cáo") ||
+      agent.sourceOrigin === "ui")
+  ) {
+    const matchedSource =
+      dataSources.find(
+        (ds) =>
+          lower.includes(ds.slug.toLowerCase()) ||
+          lower.includes(ds.name.toLowerCase()),
+      ) ?? dataSources[0];
+
+    const qArgs = { sourceSlug: matchedSource.slug };
+    onToolEvent("call", "query_data_source", qArgs);
+    const dsResult = (await ALL_NKI_TOOLS.query_data_source.execute(
+      qArgs,
+      toolCtx,
+    )) as Record<string, unknown>;
+    onToolEvent("result", "query_data_source", dsResult);
+
+    sections.push(
+      `### Dữ Liệu Thực Tế Từ Nguồn Kết Nối: ${matchedSource.name} (\`${matchedSource.slug}\`)`,
+      `- **Loại nguồn:** \`${matchedSource.sourceType}\` | **Đồng bộ lúc:** ${matchedSource.lastSyncedAt ? new Date(matchedSource.lastSyncedAt).toLocaleString("vi-VN") : "Chưa đồng bộ"}`,
+      `- **Tóm tắt:** ${matchedSource.cachedPreview ?? "Không có bản xem trước"}`,
+      dsResult.data
+        ? `\`\`\`json\n${JSON.stringify(dsResult.data, null, 2).slice(0, 1000)}\n\`\`\``
+        : "",
+    );
   }
 
   // 1. Luồng Kỹ sư Báo giá In 3D & Linh kiện
@@ -270,7 +363,7 @@ async function runOfflinePlaybookTurn(
     }
   }
 
-  // 2. Tra cứu linh kiện 3D nếu câu hỏi nhắc tới nozzle / pei / bambu / hotend / linh kiện
+  // 2. Tra cứu linh kiện 3D
   if (
     hasTool("lookup_3d_spare_parts") &&
     (lower.includes("nozzle") ||
@@ -367,7 +460,7 @@ async function runOfflinePlaybookTurn(
     );
   }
 
-  // 5. Luồng Ad Studio (tự động trình duyệt Cổng số 1 trước khi bật Ads)
+  // 5. Luồng Ad Studio
   if (agent.slug === "ad-studio" && sections.length === 0) {
     onToolEvent("call", "read_nki_knowledge", { docKey: "buyerVoiceDictionary" });
     const voiceDoc = await ALL_NKI_TOOLS.read_nki_knowledge.execute(
@@ -404,7 +497,7 @@ async function runOfflinePlaybookTurn(
     }
   }
 
-  // 6. Luồng Quản lý cấp cao (CMO / COO) tự động phân rã việc cho cấp dưới
+  // 6. Luồng Quản lý cấp cao (CMO / COO)
   if ((agent.slug === "cmo" || agent.slug === "coo-ops") && sections.length === 0) {
     const targetSubAgent =
       agent.slug === "cmo"
@@ -438,15 +531,15 @@ async function runOfflinePlaybookTurn(
 
   if (sections.length === 0) {
     sections.push(
-      `### Báo Cáo Xử Lý Từ ${agent.name}`,
-      `Đã tiếp nhận yêu cầu: *"${lastUserMsg}"* và đối chiếu với quy chuẩn vận hành NKI Corp.`,
-      `- Phòng ban phụ trách: \`${agent.department}\` | Mảng: \`${task.businessLine}\``,
-      `- Công cụ sẵn sàng: ${agent.tools.map((t) => `\`${t}\``).join(", ") || "Mặc định"}`,
+      `### Báo Cáo Xử Lý Từ ${agent.name} (${agent.title})`,
+      `Đã tiếp nhận yêu cầu: *"${lastUserMsg}"*`,
+      `- **Hướng dẫn nghiệp vụ đang áp dụng:** ${agent.systemPrompt.slice(0, 240)}...`,
+      `- **Công cụ trang bị:** ${agent.tools.map((t) => `\`${t}\``).join(", ") || "Mặc định"}`,
     );
   }
 
   sections.push(
-    `\n---\n*💡 Lưu ý: Hệ thống đang chạy ở **Chế độ Vận hành Định lượng Nội bộ** (chưa điền \`GEMINI_API_KEY\` trong file \`.env\`). Điền khóa Gemini API để mở khóa toàn bộ khả năng suy luận ngôn ngữ tự nhiên của \`${agent.model}\`.*`,
+    `\n---\n*💡 Chế độ hiện tại: **Định lượng & Kết nối Dữ liệu Thật** (chưa điền \`GEMINI_API_KEY\` trong \`.env\`). Khi điền khóa Gemini API, \`${agent.model}\` sẽ phân tích sâu toàn bộ dữ liệu thu thập được bằng ngôn ngữ tự nhiên.*`,
   );
 
   const finalOutput = sections.join("\n");
