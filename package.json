@@ -1,0 +1,27 @@
+{
+  "name": "nki-corp-agents",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Hệ điều hành Trung tâm Điều hành (NKI Corp Hub) & Đội ngũ Tự động hóa (NKI Agents)",
+  "scripts": {
+    "dev": "node scripts/dev-all.mjs",
+    "dev:hub": "pnpm --filter @nki/hub-server dev",
+    "dev:agents": "pnpm --filter @nki/agents dev",
+    "dev:web": "pnpm --filter @nki/hub-web dev",
+    "agent:new": "pnpm --filter @nki/agents agent:new",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "packageManager": "pnpm@12.26.0",
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}
